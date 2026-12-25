@@ -14,7 +14,7 @@ use feed_db::{TenantTx, keystore};
 use feed_fetch::Fetcher;
 use feed_ingest::{
     Ingest, Queue, Store,
-    subscriptions::{self, InboxItem, Subscription},
+    subscriptions::{self, Changes, InboxItem, Subscription},
     webhook,
 };
 use feed_testing::{connect, key_ring, pool};
@@ -221,13 +221,15 @@ impl Tenant {
 
     async fn subscribe(&self, url: &str) -> Uuid {
         let mut tx = self.begin().await;
-        let feed = subscriptions::add(&mut tx, url).await.unwrap();
+        let feed = subscriptions::add(&mut tx, url, false).await.unwrap();
         tx.commit().await.unwrap();
         feed
     }
 
     async fn inbox(&self) -> Vec<InboxItem> {
-        subscriptions::inbox(&mut self.begin().await).await.unwrap()
+        subscriptions::inbox(&mut self.begin().await, None)
+            .await
+            .unwrap()
     }
 
     async fn delivered(&self) -> i64 {
@@ -379,9 +381,16 @@ async fn health_follows_failures_and_recovery() {
     assert_eq!(tenant.feed().await.health, "down");
     // Six intervals are longer for a feed that is polled less often.
     let mut tx = tenant.begin().await;
-    subscriptions::update(&mut tx, id, None, Some(60))
-        .await
-        .unwrap();
+    subscriptions::update(
+        &mut tx,
+        id,
+        Changes {
+            poll_minutes: Some(60),
+            ..Changes::default()
+        },
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(tenant.feed().await.health, "degraded");
 
@@ -433,9 +442,16 @@ async fn feeds_nobody_wants_are_not_polled() {
     let paused = tenant.subscribe("http://paused.test/").await;
     let removed = tenant.subscribe("http://removed.test/").await;
     let mut tx = tenant.begin().await;
-    subscriptions::update(&mut tx, paused, Some(false), None)
-        .await
-        .unwrap();
+    subscriptions::update(
+        &mut tx,
+        paused,
+        Changes {
+            enabled: Some(false),
+            ..Changes::default()
+        },
+    )
+    .await
+    .unwrap();
     subscriptions::remove(&mut tx, removed).await.unwrap();
     tx.commit().await.unwrap();
     world.poll_all().await;

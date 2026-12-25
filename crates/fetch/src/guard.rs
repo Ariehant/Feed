@@ -82,6 +82,37 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// Which addresses a client may connect to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// The public internet only. For anything a user can influence.
+    Public,
+    /// Private and local addresses only, so that data cannot leave by mistake.
+    Private,
+    Anywhere,
+}
+
+impl Reach {
+    fn predicate(self) -> fn(IpAddr) -> bool {
+        match self {
+            Self::Public => is_public,
+            Self::Private => |ip| !is_public(ip),
+            Self::Anywhere => |_| true,
+        }
+    }
+
+    /// Whether `url` names a host, or an address within reach.
+    #[must_use]
+    pub fn allows_literal(self, url: &Url) -> bool {
+        match url.host() {
+            Some(Host::Domain(_)) => true,
+            Some(Host::Ipv4(ip)) => self.predicate()(ip.into()),
+            Some(Host::Ipv6(ip)) => self.predicate()(ip.into()),
+            None => false,
+        }
+    }
+}
+
 /// Everything except the special-purpose blocks of the IANA registry.
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     !matches!(
@@ -130,7 +161,7 @@ pub(crate) struct Resolver {
 }
 
 impl Resolver {
-    pub fn system() -> Self {
+    pub fn system(reach: Reach) -> Self {
         Self {
             lookup: Arc::new(|name| {
                 Box::pin(async move {
@@ -139,7 +170,7 @@ impl Resolver {
                     Ok(found.collect())
                 })
             }),
-            allows: is_public,
+            allows: reach.predicate(),
         }
     }
 
@@ -323,7 +354,27 @@ mod tests {
 
     #[tokio::test]
     async fn the_system_resolver_is_vetted() {
-        let found = Resolver::system().vetted("localhost".to_owned()).await;
+        let found = Resolver::system(Reach::Public)
+            .vetted("localhost".to_owned())
+            .await;
         assert_eq!(found, Err(ResolveError::Blocked));
+        let private = Resolver::system(Reach::Private);
+        assert!(private.vetted("localhost".to_owned()).await.is_ok());
+    }
+
+    #[test]
+    fn reach_also_covers_address_literals() {
+        let allows = |reach: Reach, url: &str| reach.allows_literal(&Url::parse(url).unwrap());
+        for (url, private) in [
+            ("http://10.0.0.5:8000/v1", true),
+            ("http://[fd00::1]/v1", true),
+            ("https://1.1.1.1/v1", false),
+            ("https://[2606:4700::1111]/v1", false),
+        ] {
+            assert_eq!(allows(Reach::Private, url), private, "{url}");
+            assert_eq!(allows(Reach::Public, url), !private, "{url}");
+            assert!(allows(Reach::Anywhere, url));
+        }
+        assert!(allows(Reach::Private, "http://model:8000/v1"));
     }
 }

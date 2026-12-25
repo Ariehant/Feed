@@ -16,6 +16,8 @@ pub enum ConfigError {
     Invalid { key: String, reason: String },
     #[error("{0} must not hold a secret directly; set {0}_FILE to a file path")]
     InlineSecret(String),
+    #[error("the file named by {0} is empty")]
+    EmptySecret(String),
     #[error("cannot read the file named by {key}: {source}")]
     SecretFile { key: String, source: std::io::Error },
 }
@@ -71,6 +73,20 @@ impl Env {
             .transpose()
     }
 
+    /// Like [`secret`](Self::secret), but `None` if the file is not set or empty.
+    ///
+    /// # Errors
+    /// If the secret was passed inline, or its file cannot be read.
+    pub fn optional_secret(&self, key: &str) -> Result<Option<SecretString>, ConfigError> {
+        let file_key = format!("{key}_FILE");
+        match self.secret(key) {
+            Ok(secret) => Ok(Some(secret)),
+            Err(ConfigError::Missing(missing)) if missing == file_key => Ok(None),
+            Err(ConfigError::EmptySecret(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Reads the secret stored in the file named by `<key>_FILE`.
     ///
     /// # Errors
@@ -87,10 +103,7 @@ impl Env {
         })?;
         let value = raw.trim_end_matches(['\r', '\n']);
         if value.is_empty() {
-            return Err(ConfigError::Invalid {
-                key: file_key,
-                reason: "file is empty".to_owned(),
-            });
+            return Err(ConfigError::EmptySecret(file_key));
         }
         Ok(SecretString::from(value))
     }
@@ -134,6 +147,17 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ConfigError::InlineSecret(_)));
         assert!(!error.to_string().contains("hunter2"));
+    }
+
+    #[test]
+    fn an_optional_secret_may_be_absent_but_not_unreadable() {
+        let read = |pairs: &[(&str, &str)]| env(pairs).optional_secret("PW");
+        assert!(matches!(read(&[]), Ok(None)));
+        assert!(matches!(read(&[("PW_FILE", "/dev/null")]), Ok(None)));
+        let missing = read(&[("PW_FILE", "/does/not/exist")]);
+        assert!(matches!(missing, Err(ConfigError::SecretFile { .. })));
+        let inline = read(&[("PW", "x")]);
+        assert!(matches!(inline, Err(ConfigError::InlineSecret(_))));
     }
 
     #[test]

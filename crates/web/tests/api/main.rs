@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, reason = "integration test")]
 
 mod feeds;
+mod settings;
 
 use std::{
     collections::HashMap,

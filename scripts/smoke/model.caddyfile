@@ -1,0 +1,14 @@
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+:8000 {
+	log
+	handle /v1/chat/completions {
+		root * /srv
+		method GET
+		rewrite * /answer.json
+		file_server
+	}
+}

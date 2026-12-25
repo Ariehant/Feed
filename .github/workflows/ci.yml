@@ -43,6 +43,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
+      - name: Golden set
+        run: cargo run --locked --package feed-classify --example golden check
       - name: Database privilege tests
         run: scripts/test-db.sh
 

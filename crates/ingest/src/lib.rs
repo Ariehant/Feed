@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 pub use queue::Queue;
 pub use store::{Store, StoreError};
+pub use text::tidy;
 
 /// Something of ours failed, as opposed to a feed. Worth trying again.
 #[derive(Debug, thiserror::Error)]

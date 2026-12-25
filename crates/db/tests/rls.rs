@@ -15,7 +15,12 @@ const NOT_TENANT_DATA: [&str; 1] = [
 ];
 /// The shared pool holds public data once for all tenants. Those who may see it
 /// is the subject of `the_pool_is_visible_only_through_own_rows`.
-const POOL: [&str; 3] = ["app.feed_items", "app.feeds", "app.items"];
+const POOL: [&str; 4] = [
+    "app.classifications",
+    "app.feed_items",
+    "app.feeds",
+    "app.items",
+];
 const ROLES: [&str; 2] = ["feed_web", "feed_worker"];
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
@@ -78,6 +83,21 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.subscriptions (tenant_id, feed_id) VALUES ($1, $2)",
         "INSERT INTO app.tenant_items (tenant_id, item_id, feed_id) VALUES ($1, $2, $2)",
         "INSERT INTO app.webhooks (feed_id, tenant_id, secret) VALUES ($2, $1, '')",
+        "INSERT INTO app.classifications
+             (item_id, tier, priority_hint, model_score, entities, summary, model_version, prompt_version)
+         SELECT $2, 'news', 1, 1, '[]', '', 'm', 1 WHERE $1::uuid IS NOT NULL",
+        "INSERT INTO app.tenant_classifications
+             (tenant_id, item_id, tier, priority_hint, model_score, entities, summary, model_version, prompt_version)
+         VALUES ($1, $2, 'news', 1, 1, '[]', '', 'm', 1)",
+        "INSERT INTO app.classification_jobs (item_id, tenant_id) VALUES ($2, $1)",
+        "INSERT INTO app.failed_classification (item_id, tenant_id, attempts, error)
+         VALUES ($2, $1, 3, 'x')",
+        "INSERT INTO app.model_usage (tenant_id, day, calls)
+         SELECT $1, app.today(), 1 WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO app.model_settings (tenant_id, endpoint, model, api_key)
+         VALUES ($1, 'https://example.com/', 'm', uuid_send($2))",
+        "INSERT INTO app.policies (tenant_id, keywords)
+         SELECT $1, '{x}' WHERE $2::uuid IS NOT NULL",
     ] {
         sqlx::query(sql)
             .bind(tenant)
@@ -243,8 +263,9 @@ async fn the_pool_is_visible_only_through_own_rows() {
     }
 
     let web = pool("feed_web").await;
-    let count = |table| format!("SELECT count(id) FROM {table} WHERE $1::uuid IS NOT NULL");
-    for table in ["app.feeds", "app.items"] {
+    let count = |table| format!("SELECT count(*) FROM {table} WHERE $1::uuid IS NOT NULL");
+    for table in ["app.feeds", "app.items", "app.classifications"] {
+        let a = seed(&mut db).await;
         let mut tx = TenantTx::begin(&web, a).await.unwrap();
         assert_eq!(attempt(&mut tx, count(table), a).await, Some(1), "{table}");
         drop(tx);
@@ -277,6 +298,21 @@ async fn the_pool_is_visible_only_through_own_rows() {
          SELECT count(*) FROM w",
         "WITH w AS (INSERT INTO app.tenant_items (tenant_id, item_id, feed_id)
                     VALUES ($1, $1, $1) RETURNING 1) SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.classifications SET summary = 'x' WHERE item_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.tenant_items SET priority = 1 WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.model_usage SET calls = 0 WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "SELECT count(api_key) FROM app.model_settings WHERE tenant_id = $1",
+        "SELECT count(*) FROM app.claim_calls(false, 1, $1, '1 minute')",
+        "SELECT count(*) FROM app.claim_scorings(false, true, 1, $1, '1 minute')",
+        "SELECT count(app.drop_idle_classifications()) WHERE $1::uuid IS NOT NULL",
+        "SELECT count(app.uses_own_model($1))",
+        "SELECT count(*) FROM app.scoring_targets($1, $1, $1, 1)",
+        "SELECT count(app.apply_scores($1, 'failed', '{}', '{}', '{}'))",
+        "SELECT count(app.finish_classification($1, $1, $1, 'x'))",
+        "SELECT count(app.release_classifications($1))",
         "SELECT count(app.deliver($1, '{}', $1, 1))",
         "SELECT count(app.deliver_to(ARRAY[$1], $1, '{}'))",
     ] {

@@ -6,13 +6,13 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, patch, post},
 };
 use feed_db::TenantTx;
 use feed_ingest::{
-    subscriptions::{self, InboxItem, Subscription, SubscriptionError},
+    subscriptions::{self, Changes, InboxItem, Subscription, SubscriptionError},
     webhook,
 };
 use serde::{Deserialize, Serialize};
@@ -44,6 +44,8 @@ pub fn router(state: Arc<AppState>) -> Router {
 #[derive(Deserialize)]
 struct NewFeed {
     url: String,
+    #[serde(default)]
+    allowlisted: bool,
 }
 
 #[derive(Deserialize)]
@@ -52,9 +54,8 @@ struct NewWebhook {
 }
 
 #[derive(Deserialize)]
-struct Changes {
-    enabled: Option<bool>,
-    poll_minutes: Option<i32>,
+struct Filter {
+    priority: Option<i16>,
 }
 
 #[derive(Serialize)]
@@ -70,13 +71,13 @@ struct AddedWebhook {
     secret: String,
 }
 
-async fn begin(state: &AppState, tenant: Uuid) -> Result<TenantTx, ApiError> {
+pub(crate) async fn begin(state: &AppState, tenant: Uuid) -> Result<TenantTx, ApiError> {
     TenantTx::begin(&state.pool, tenant)
         .await
         .map_err(|error| SubscriptionError::from(error).into())
 }
 
-async fn commit(tx: TenantTx) -> Result<(), ApiError> {
+pub(crate) async fn commit(tx: TenantTx) -> Result<(), ApiError> {
     tx.commit()
         .await
         .map_err(|error| SubscriptionError::from(error).into())
@@ -96,7 +97,7 @@ async fn add(
     Json(body): Json<NewFeed>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    let id = subscriptions::add(&mut tx, &body.url).await?;
+    let id = subscriptions::add(&mut tx, &body.url, body.allowlisted).await?;
     commit(tx).await?;
     Ok((StatusCode::CREATED, Json(Added { id })))
 }
@@ -108,7 +109,7 @@ async fn update(
     Json(body): Json<Changes>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    subscriptions::update(&mut tx, feed, body.enabled, body.poll_minutes).await?;
+    subscriptions::update(&mut tx, feed, body).await?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -143,9 +144,10 @@ async fn add_webhook(
 async fn items(
     State(state): AppStateRef,
     Authenticated(session): Authenticated,
+    Query(filter): Query<Filter>,
 ) -> Result<Json<Vec<InboxItem>>, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    Ok(Json(subscriptions::inbox(&mut tx).await?))
+    Ok(Json(subscriptions::inbox(&mut tx, filter.priority).await?))
 }
 
 async fn deliver(

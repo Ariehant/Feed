@@ -121,7 +121,8 @@ fn is_block(tag: &str) -> bool {
 }
 
 /// Collapses white space, drops invisible characters and cuts to length.
-fn tidy(text: &str, max: usize) -> String {
+#[must_use]
+pub fn tidy(text: &str, max: usize) -> String {
     let mut out = String::new();
     let (mut length, mut newlines, mut space) = (0, 0, false);
     for c in text.chars() {

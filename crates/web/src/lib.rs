@@ -6,6 +6,7 @@ mod csrf;
 mod error;
 mod extract;
 mod feeds;
+mod settings;
 
 use std::{sync::Arc, time::Duration};
 
@@ -56,7 +57,8 @@ pub struct AppState {
 pub fn api(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api/auth", api::router(state.clone()))
-        .merge(feeds::router(state))
+        .merge(feeds::router(state.clone()))
+        .merge(settings::router(state))
 }
 
 /// Wraps `routes` in the middleware every endpoint must have.

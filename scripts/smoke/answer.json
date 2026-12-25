@@ -1,0 +1,10 @@
+{
+  "choices": [
+    {
+      "message": {
+        "role": "assistant",
+        "content": "{\"tier\": \"exploited\", \"priority_hint\": \"P2\", \"score\": 50, \"entities\": [{\"kind\": \"cve\", \"value\": \"CVE-2099-0001\"}, {\"kind\": \"product\", \"value\": \"Smoke advisory\"}], \"summary\": \"The smoke test found it.\"}"
+      }
+    }
+  ]
+}

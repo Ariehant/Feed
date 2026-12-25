@@ -86,7 +86,25 @@ services:
       FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:-feed}
       FEED_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_access_key
       FEED_S3_SSE: ${FEED_S3_SSE:-}
-    secrets: [db_worker_password, kek, smtp_password, s3_secret_access_key]
+      # Items are scored without a classification until this is set. It must have
+      # a private address, or be reached with a client certificate.
+      FEED_MODEL_ENDPOINT: ${FEED_MODEL_ENDPOINT:-}
+      FEED_MODEL_NAME: ${FEED_MODEL_NAME:-}
+      FEED_MODEL_CONTEXT_TOKENS: ${FEED_MODEL_CONTEXT_TOKENS:-}
+      FEED_MODEL_MAX_TOKENS: ${FEED_MODEL_MAX_TOKENS:-}
+      FEED_MODEL_RESPONSE_FORMAT: ${FEED_MODEL_RESPONSE_FORMAT:-}
+      FEED_MODEL_CONCURRENCY: ${FEED_MODEL_CONCURRENCY:-}
+      FEED_MODEL_API_KEY_FILE: /run/secrets/model_api_key
+      FEED_MODEL_CLIENT_CERT_FILE: /run/secrets/model_client_cert
+      FEED_MODEL_CA_FILE: /run/secrets/model_ca
+    secrets:
+      - db_worker_password
+      - kek
+      - smtp_password
+      - s3_secret_access_key
+      - model_api_key
+      - model_client_cert
+      - model_ca
     networks: [pool, egress]
     depends_on: *needs-schema
 
@@ -185,4 +203,7 @@ secrets:
   oauth_github_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_github_secret" }
   oauth_google_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_google_secret" }
   s3_secret_access_key: { file: "${FEED_SECRETS_DIR:-./secrets}/s3_secret_access_key" }
+  model_api_key: { file: "${FEED_SECRETS_DIR:-./secrets}/model_api_key" }
+  model_client_cert: { file: "${FEED_SECRETS_DIR:-./secrets}/model_client_cert" }
+  model_ca: { file: "${FEED_SECRETS_DIR:-./secrets}/model_ca" }
   pgbouncer_userlist: { file: "${FEED_SECRETS_DIR:-./secrets}/pgbouncer_userlist" }

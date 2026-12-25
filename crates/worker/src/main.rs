@@ -1,10 +1,16 @@
-//! Background worker: polls feeds, delivers items, processes webhooks, sends
-//! queued email and deletes expired rows. It serves `/healthz` on its loopback
-//! interface only.
+//! Background worker: polls feeds, delivers items, processes webhooks, classifies
+//! and scores items, sends queued email and deletes expired rows. It serves
+//! `/healthz` on its loopback interface only.
 
-use std::{net::SocketAddr, num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
+use feed_classify::{Classifier, Model, Work};
 use feed_common::{config::Env, health, shutdown, telemetry};
 use feed_crypto::KeyRing;
 use feed_db::DbConfig;
@@ -20,6 +26,12 @@ const QUEUE_IDLE: Duration = Duration::from_secs(1);
 const QUEUE_ERROR: Duration = Duration::from_secs(10);
 /// 10 MiB per second, for all fetches together.
 const DEFAULT_EGRESS: NonZeroU32 = NonZeroU32::new(10 * 1024 * 1024).unwrap();
+const SCORINGS: usize = 4;
+const CLASSIFIER_CONNECTIONS: u32 = 4;
+/// Calls to the shared model at the same time.
+const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+/// Calls to tenants' own models at the same time.
+const OWN_CONCURRENCY: usize = 8;
 const PURGE_EVERY: Duration = Duration::from_mins(15);
 
 #[tokio::main]
@@ -32,9 +44,23 @@ async fn main() -> anyhow::Result<()> {
 
     telemetry::init();
     let ring = Arc::new(KeyRing::parse(&env.secret("FEED_KEK")?).context("FEED_KEK_FILE")?);
-    let pool = DbConfig::from_env(&env)?.lazy_pool();
+    let mut database = DbConfig::from_env(&env)?;
+    let pool = database.lazy_pool();
+    // Of its own, or a burst of deliveries would hold up classification.
+    database.max_connections = CLASSIFIER_CONNECTIONS;
+    let classifier_pool = database.lazy_pool();
     let sender = Sender::new(pool.clone(), ring.clone(), smtp_config(&env)?)?;
-    let ingest = Arc::new(ingest(&env, pool.clone(), ring)?);
+    let ingest = Arc::new(ingest(&env, pool.clone(), ring.clone())?);
+    let model = Model::from_env(&env)?;
+    if model.is_none() {
+        tracing::warn!(
+            "FEED_MODEL_ENDPOINT is not set, so items are scored without a classification"
+        );
+    }
+    let concurrency = env
+        .optional("FEED_MODEL_CONCURRENCY")?
+        .unwrap_or(DEFAULT_CONCURRENCY);
+    let classifier = Arc::new(Classifier::new(classifier_pool.clone(), ring, model)?);
     let may_crawl = env.optional::<Url>("FEED_CRAWLER_CONTACT_URL")?.is_some();
     let checked = pool.clone();
     let router = health::router(move || feed_db::is_reachable(checked.clone()));
@@ -48,6 +74,13 @@ async fn main() -> anyhow::Result<()> {
     jobs.spawn(send_mail(sender, stopping.clone()));
     for queue in [Queue::Fanout, Queue::Webhook] {
         jobs.spawn(ingest.clone().run_queue(queue, stopping.clone()));
+    }
+    for (work, slots) in [
+        (Work::Scoring, SCORINGS),
+        (Work::Shared, concurrency.get()),
+        (Work::Own, OWN_CONCURRENCY),
+    ] {
+        jobs.spawn(classifier.clone().run(work, slots, stopping.clone()));
     }
     jobs.spawn(purge_expired(pool.clone(), stopping.clone()));
     if may_crawl {
@@ -65,6 +98,10 @@ async fn main() -> anyhow::Result<()> {
     while let Some(job) = jobs.join_next().await {
         job?;
     }
+    if let Err(error) = classifier.release().await {
+        tracing::warn!(%error, "classifications in progress will be repeated later");
+    }
+    classifier_pool.close().await;
     pool.close().await;
     Ok(())
 }

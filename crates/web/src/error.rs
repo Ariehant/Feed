@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use feed_auth::AuthError;
+use feed_classify::settings::SettingsError;
 use feed_ingest::{IngestError, subscriptions::SubscriptionError};
 
 /// Serialised as `{"error": "<code>"}`. Codes are part of the API.
@@ -18,6 +19,7 @@ pub enum ApiError {
     Signature,
     Subscription(SubscriptionError),
     Ingest(IngestError),
+    Settings(SettingsError),
 }
 
 impl From<AuthError> for ApiError {
@@ -35,6 +37,12 @@ impl From<SubscriptionError> for ApiError {
 impl From<IngestError> for ApiError {
     fn from(error: IngestError) -> Self {
         Self::Ingest(error)
+    }
+}
+
+impl From<SettingsError> for ApiError {
+    fn from(error: SettingsError) -> Self {
+        Self::Settings(error)
     }
 }
 
@@ -76,6 +84,15 @@ impl IntoResponse for ApiError {
                 SubscriptionError::Database(cause) => internal(cause),
             },
             Self::Ingest(cause) => internal(cause),
+            Self::Settings(error) => match error {
+                SettingsError::Keywords => (StatusCode::UNPROCESSABLE_ENTITY, "keywords"),
+                SettingsError::Endpoint => (StatusCode::UNPROCESSABLE_ENTITY, "url_not_allowed"),
+                SettingsError::Model => (StatusCode::UNPROCESSABLE_ENTITY, "model"),
+                SettingsError::ApiKey => (StatusCode::UNPROCESSABLE_ENTITY, "api_key"),
+                SettingsError::Plan => (StatusCode::FORBIDDEN, "plan"),
+                SettingsError::Key(cause) => internal(cause),
+                SettingsError::Database(cause) => internal(cause),
+            },
         };
         let mut response = (status, Json(serde_json::json!({ "error": code }))).into_response();
         if let Self::Auth(AuthError::Throttled(seconds)) = self {

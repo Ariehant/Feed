@@ -8,6 +8,7 @@ export FEED_DOMAIN=localhost FEED_HTTPS_PORT=${FEED_SMOKE_PORT:-58443}
 base="https://localhost:$FEED_HTTPS_PORT"
 export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
 export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
+export FEED_MODEL_ENDPOINT=http://model:8000/v1 FEED_MODEL_NAME=smoke-model FEED_MODEL_CONTEXT_TOKENS=8192
 files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
 
@@ -71,7 +72,7 @@ mailed_token() {
 scripts/dev-secrets.sh
 down
 compose --profile admin build
-compose up --detach --wait web worker caddy mail objects feeds
+compose up --detach --wait web worker caddy mail objects feeds model
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -113,6 +114,7 @@ done
 pass "containers are non-root, read-only, capability-free, and only 443 is published"
 
 email=smoke@example.com
+signed_up_at=$SECONDS
 password=$(openssl rand -hex 16)
 login() { api POST /login "$(jq --null-input --arg e "$email" --arg p "$1" '{email: $e, password: $p}')"; }
 csrf=$(api GET /csrf | jq --raw-output .token)
@@ -139,6 +141,15 @@ wait_for "the item did not arrive" /api/items \
     fail "the originals are not in object storage"
 compose logs feeds | grep --quiet --fixed-strings '(+https://example.com/crawler)' || fail "no contact URL was sent"
 pass "a feed is fetched, stored and delivered"
+
+wait_for "the item was not classified" /api/items \
+    '.[0] | .state == "classified" and .tier == "exploited" and .priority == 1
+        and .entities == [{"kind": "product", "value": "Smoke advisory"}]'
+took=$((SECONDS - signed_up_at))
+((took < 180)) || fail "the first classified item took $took s"
+[[ $(compose logs model | grep --count '"uri":"/v1/chat/completions"') == 1 ]] || fail "not exactly one model call"
+[[ $(api GET /api/model | jq .calls_today) == 1 ]] || fail "the call was not counted"
+pass "the first classified item arrives $took s after signup (budget 180)"
 
 wait_for "a private address was not refused" /api/feeds \
     'any(.[]; .url == "http://inside.example.com/feed.xml" and .last_error == "unreachable")'

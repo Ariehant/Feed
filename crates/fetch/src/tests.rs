@@ -73,10 +73,10 @@ impl Server {
             }),
             allows,
         };
-        Fetcher::with_resolver(
+        Fetcher::with_builder(
             "feed-test (+https://example.com)",
             NonZeroU32::MAX,
-            resolver,
+            builder(resolver),
         )
         .unwrap()
     }

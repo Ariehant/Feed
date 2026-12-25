@@ -2,20 +2,22 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M2** (accounts, tenancy, encryption, fetch pool). People can sign up,
-subscribe to feeds and read what arrives, through the JSON API. Classification
-and the UI come later, so the pages that emailed links point to do not exist yet.
+Status: **M3** (accounts, tenancy, encryption, fetch pool, classification). People
+can sign up, subscribe to feeds and read what arrives, sorted into four
+priorities, through the JSON API. The UI comes later, so the pages that emailed
+links point to do not exist yet.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `crates/web` | HTTP application |
-| `crates/worker` | Polls feeds, delivers items, sends queued mail, deletes expired rows |
+| `crates/worker` | Polls feeds, delivers and classifies items, sends queued mail, deletes expired rows |
 | `crates/admin` | Operator commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
+| `crates/classify` | Model client, prompt, scoring, policies |
 | `crates/mail` | Encrypted mail queue and SMTP |
 | `crates/crypto` | Envelope encryption, random tokens |
 | `crates/migrate` | Applies migrations and exits; the only binary with DDL rights |
@@ -42,18 +44,20 @@ HTTP listener. If 443 is taken, set `FEED_HTTPS_PORT` and `FEED_PUBLIC_URL`.
 `.env.example` lists every setting.
 
 No feed is fetched until you set `FEED_CRAWLER_CONTACT_URL` to a page of yours:
-it is sent to every site, so that its owner can reach you.
+it is sent to every site, so that its owner can reach you. Items are not
+classified until you [connect a model](#connecting-a-model).
 
 ## Check it
 
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API and the fetch pool, on real Postgres and pgBouncer |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, SSRF guard, webhooks, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the fetch pool and classification, on real Postgres and pgBouncer |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, key rotation, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
+| `cargo run -p feed-classify --example golden check` | How well the model sorts, from its recorded answers |
 | `cargo deny check`, `cargo audit --deny warnings` | Advisories, licenses, sources |
 
 CI runs all of these except the timing on every push, and daily to catch new advisories.
@@ -92,6 +96,8 @@ Never put these in `.env`; each goes in its own file under `secrets/`.
   callback with the provider, exactly:
   `https://<host>/api/auth/oauth/<github|google>/callback`
 
+- **Model**: see [Classification](#classification) and `.env.example`.
+
 `dev-secrets.sh` creates these files read-only: `chmod u+w` them first.
 
 ## Feeds
@@ -101,10 +107,10 @@ Same rules as the auth API: session cookie, CSRF token, JSON.
 | Endpoint | Body |
 | --- | --- |
 | `GET /api/feeds` | subscriptions with their health |
-| `POST /api/feeds` | `url` |
-| `PATCH /api/feeds/{id}` | `enabled`, `poll_minutes` (15 to 1440), either or both |
+| `POST /api/feeds` | `url`, `allowlisted` (optional) |
+| `PATCH /api/feeds/{id}` | `enabled`, `poll_minutes` (15 to 1440), `allowlisted`; any of them |
 | `DELETE /api/feeds/{id}` | |
-| `GET /api/items` | the newest 50 |
+| `GET /api/items` | the newest 50; `?priority=1` to `4` for one bucket |
 | `POST /api/webhooks` | `name`; returns a path and a key, shown only once |
 
 A `url` can be an RSS, Atom or JSON feed, `rsshub://<route>` if an instance is
@@ -147,10 +153,77 @@ both compressed and decompressed. A document may have 5000 entries and 100,000
 elements; `crates/ingest/src/limits.rs` counts them before it is parsed. Fetch
 user-supplied URLs only through `feed-fetch`.
 
+## Classification
+
+The worker asks a language model what each item is, then scores the item for each
+tenant. The code is in `crates/classify`.
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/policy` | keywords, P1 items of the last day, and a warning above 15 |
+| `PUT /api/policy` | `keywords`: up to 100, matched as whole words, in any case |
+| `GET /api/model` | calls today, the daily quota, and the own model without its key |
+| `PUT /api/model` | `endpoint` (https, public), `model`, `api_key`; Pro and Team only |
+| `DELETE /api/model` | back to the shared model |
+
+### Connecting a model
+
+Set `FEED_MODEL_ENDPOINT`, `FEED_MODEL_NAME` and `FEED_MODEL_CONTEXT_TOKENS`, as
+described in `.env.example`. The worker refuses to send items to a public address
+unless it has a client certificate to show. Then measure the model on the 50 items
+in `crates/classify/golden/items.json`, with the same settings in the environment:
+
+```sh
+cargo run --package feed-classify --example golden record
+```
+
+This stores the answers in `golden/answers.json`. Commit it: from then on CI fails
+if a bucket has less than 80% precision or recall, or if `PROMPT_VERSION` changes
+without a new recording. **Until then CI only warns that nothing was checked.**
+
+### Tiers and scores
+
+`score = tier + 15 per keyword (at most 45) - 1 per day of age (at most 20)`,
+between 0 and 100. 75 and up is P1, 50 P2, 25 P3, less is P4.
+
+| Tier | Points | Meaning |
+| --- | --- | --- |
+| `exploited` | 80 | a flaw in use by attackers, or with a public exploit |
+| `vulnerability` | 55 | a new flaw, an advisory or a patch |
+| `research` | 40 | original technical analysis |
+| `tooling` | 30 | tools, libraries, data sets |
+| `unknown` | 30 | too little to tell, or not classified |
+| `news` | 15 | incidents, companies, law, people |
+| `other` | 0 | marketing, events, anything else |
+
+Items of an allowlisted feed are P1 with a score of 100 at once, without the model.
+The model's own `score` and `priority_hint` are stored but not used. A changed
+policy applies to items scored from then on.
+
+### How it works
+
+- The shared model classifies an item once for everybody. The call counts against
+  the quota of one tenant who waits for the item: whoever has used the least of
+  theirs. In the same order they are served, so a flood does not hold up others.
+- Quotas are 50, 5000 and 25,000 calls a day for Free, Pro and Team. Without quota
+  or model an item is scored as `unknown`, which makes it `unclassified`.
+- An answer that breaks the format, or names a CVE the item does not, is refused.
+  After three, the item is parked in `app.failed_classification`. If the model
+  cannot be reached, items get a provisional score and wait, for up to a day.
+- An item's text is written by strangers and may address the model. It is sent as
+  data between random markers, the model has no tools, the answer must fit a
+  narrow format, and entities that do not occur in the text are dropped. What is
+  left is that an item can talk itself into another bucket.
+- A tenant's own model decides only what that tenant sees. It is reached like a
+  feed: at public addresses only, on port 443.
+- Jobs are rows in `app.classification_jobs`, handed out by functions in
+  `0004_classification.sql`. A row of `tenant_items` may only be `waiting` while
+  its job exists.
+
 ## Encryption
 
 Each tenant has a random data key (DEK). It seals TOTP secrets, webhook
-keys, queued mail and queued webhook documents with XChaCha20-Poly1305, bound to
+keys, model API keys, queued mail and queued webhook documents with XChaCha20-Poly1305, bound to
 the tenant and purpose. The database holds the
 DEK only wrapped by the master key (KEK), which comes from `secrets/kek`.
 
@@ -194,7 +267,7 @@ to read and write objects in it.
 - A new table needs a `tenant_id`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, the
   tenant policy, explicit grants, and a row in `seed()` in
   `crates/db/tests/rls.rs`. The tests fail until it has them.
-- `feeds`, `items` and `feed_items` are shared and have no `tenant_id`. The web
+- `feeds`, `items`, `feed_items` and `classifications` are shared and have no `tenant_id`. The web
   role sees a feed only through a subscription, and an item only if delivered.
 - Row level security also applies to `feed_migrator`: a migration that rewrites
   tenant rows silently matches none, unless it adds a policy for itself first.

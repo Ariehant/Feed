@@ -14,7 +14,7 @@ use flate2::write::MultiGzDecoder;
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use guard::{ResolveError, Resolver};
 use reqwest::{
-    Client, StatusCode,
+    Client, ClientBuilder, StatusCode,
     header::{self, HeaderMap, HeaderValue},
     redirect,
 };
@@ -22,7 +22,7 @@ use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
-pub use guard::{UrlError, is_public, parse_url};
+pub use guard::{Reach, UrlError, is_public, parse_url};
 
 /// Applies to what is received and, separately, to what it decompresses to.
 pub const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -126,6 +126,35 @@ pub enum Outcome {
     Fetched(Box<Fetched>),
 }
 
+/// A client that connects only to addresses within `reach` and follows no
+/// redirects. Address literals bypass name resolution, so check those with
+/// [`Reach::allows_literal`].
+pub fn guarded(reach: Reach) -> ClientBuilder {
+    builder(Resolver::system(reach))
+}
+
+/// Resolves only the given names, to the given addresses, **unchecked**.
+#[cfg(feature = "testing")]
+pub fn unguarded(
+    lookup: impl Fn(&str) -> Option<std::net::SocketAddr> + Send + Sync + 'static,
+) -> ClientBuilder {
+    builder(Resolver {
+        lookup: Arc::new(move |name| {
+            let found = lookup(&name).into_iter().collect();
+            Box::pin(async move { Ok(found) })
+        }),
+        allows: |_| true,
+    })
+}
+
+fn builder(resolver: Resolver) -> ClientBuilder {
+    Client::builder()
+        .dns_resolver(resolver)
+        // A proxy would resolve names itself, out of the guard's sight.
+        .no_proxy()
+        .redirect(redirect::Policy::none())
+}
+
 /// Shared by all fetches of a process, so its limits apply to their sum.
 pub struct Fetcher {
     client: Client,
@@ -141,7 +170,7 @@ impl Fetcher {
     /// # Errors
     /// If the user agent is not a valid header value, or TLS cannot be set up.
     pub fn new(user_agent: &str, egress: NonZeroU32) -> Result<Self, reqwest::Error> {
-        Self::with_resolver(user_agent, egress, Resolver::system())
+        Self::with_builder(user_agent, egress, guarded(Reach::Public))
     }
 
     /// Resolves only the given names, to the given addresses, **unchecked**.
@@ -153,29 +182,19 @@ impl Fetcher {
     pub fn for_tests(
         lookup: impl Fn(&str) -> Option<std::net::SocketAddr> + Send + Sync + 'static,
     ) -> Self {
-        let resolver = Resolver {
-            lookup: Arc::new(move |name| {
-                let found = lookup(&name).into_iter().collect();
-                Box::pin(async move { Ok(found) })
-            }),
-            allows: |_| true,
-        };
         #[expect(clippy::expect_used, reason = "test support")]
-        Self::with_resolver("feed-test", NonZeroU32::MAX, resolver).expect("static settings")
+        Self::with_builder("feed-test", NonZeroU32::MAX, unguarded(lookup))
+            .expect("static settings")
     }
 
-    fn with_resolver(
+    fn with_builder(
         user_agent: &str,
         egress: NonZeroU32,
-        resolver: Resolver,
+        builder: ClientBuilder,
     ) -> Result<Self, reqwest::Error> {
-        let client = Client::builder()
+        // Redirects are followed below, where each target is checked.
+        let client = builder
             .user_agent(user_agent)
-            .dns_resolver(resolver)
-            // A proxy would resolve names itself, out of the guard's sight.
-            .no_proxy()
-            // Followed below, where each target is checked.
-            .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(DEADLINE)
             .pool_max_idle_per_host(0)

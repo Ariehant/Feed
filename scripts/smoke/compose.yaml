@@ -12,6 +12,15 @@ services:
     networks:
       fake-internet: { aliases: [feeds.example.com] }
       storage: { aliases: [inside.example.com] }
+  # Gives every item the same answer.
+  model:
+    build: deploy/caddy
+    command: ["caddy", "run", "--config", "/srv/model.caddyfile"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./scripts/smoke:/srv:ro"]
+    networks: [storage]
   worker:
     networks: [fake-internet]
 

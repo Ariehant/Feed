@@ -164,6 +164,8 @@ pub enum Purpose {
     WebhookSecret(Uuid),
     /// A pushed document waiting to be processed.
     WebhookBody,
+    /// The key for a tenant's own model.
+    ModelKey,
 }
 
 impl fmt::Display for Purpose {
@@ -173,6 +175,7 @@ impl fmt::Display for Purpose {
             Self::Email => f.write_str("email"),
             Self::WebhookSecret(feed) => write!(f, "webhook-secret:{feed}"),
             Self::WebhookBody => f.write_str("webhook-body"),
+            Self::ModelKey => f.write_str("model-key"),
         }
     }
 }
