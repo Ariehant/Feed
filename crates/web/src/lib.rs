@@ -1,6 +1,12 @@
 //! The HTTP application.
 
-use std::time::Duration;
+mod api;
+mod cookies;
+mod csrf;
+mod error;
+mod extract;
+
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -9,6 +15,7 @@ use axum::{
     middleware::{self, Next},
     response::Response,
 };
+use feed_auth::{Auth, oauth::Provider};
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
@@ -34,15 +41,30 @@ const SECURITY_HEADERS: [(HeaderName, &str); 5] = [
     ),
 ];
 
+/// What request handlers share.
+pub struct AppState {
+    pub auth: Auth,
+    pub providers: Vec<Provider>,
+}
+
+/// The JSON API.
+pub fn api(state: Arc<AppState>) -> Router {
+    Router::new().nest("/api/auth", api::router(state))
+}
+
 /// Wraps `routes` in the middleware every endpoint must have.
 pub fn app(routes: Router) -> Router {
     routes
+        .layer(middleware::from_fn(csrf::protect))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BODY))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
         ))
-        .layer(TraceLayer::new_for_http())
+        // The path only: query strings can carry OAuth codes.
+        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
+            tracing::info_span!("request", method = %request.method(), path = request.uri().path())
+        }))
         // Outermost, so responses produced by the layers above are covered too.
         .layer(middleware::from_fn(security_headers))
 }
@@ -63,6 +85,14 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    const CSRF: &str = "0123456789abcdef";
+
+    fn echo() -> axum::http::request::Builder {
+        Request::post("/echo")
+            .header(header::COOKIE, format!("{}={CSRF}", cookies::CSRF))
+            .header(csrf::HEADER, CSRF)
+    }
 
     async fn send(request: Request) -> Response {
         let routes = Router::new().route("/echo", post(|body: String| async { body }));
@@ -85,7 +115,7 @@ mod tests {
 
     #[tokio::test]
     async fn success_and_not_found_carry_security_headers() {
-        let ok = send(Request::post("/echo").body(Body::from("hi")).unwrap()).await;
+        let ok = send(echo().body(Body::from("hi")).unwrap()).await;
         assert_eq!(ok.status(), StatusCode::OK);
         assert_hardened(&ok);
 
@@ -97,14 +127,35 @@ mod tests {
     #[tokio::test]
     async fn oversized_body_is_refused_with_security_headers() {
         let body = vec![b'x'; MAX_REQUEST_BODY + 1];
-        let response = send(
-            Request::post("/echo")
-                .header(header::CONTENT_LENGTH, body.len())
-                .body(Body::from(body))
-                .unwrap(),
-        )
-        .await;
+        let request = echo()
+            .header(header::CONTENT_LENGTH, body.len())
+            .body(Body::from(body))
+            .unwrap();
+        let response = send(request).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_hardened(&response);
+    }
+
+    #[tokio::test]
+    async fn mutations_need_a_matching_csrf_token() {
+        let cookie = format!("{}={CSRF}", cookies::CSRF);
+        for (cookie, header) in [
+            (None, None),
+            (Some(cookie.as_str()), None),
+            (None, Some(CSRF)),
+            (Some(cookie.as_str()), Some("0123456789abcdeX")),
+            (Some("__Host-csrf="), Some("")),
+        ] {
+            let mut request = Request::post("/echo");
+            if let Some(cookie) = cookie {
+                request = request.header(axum::http::header::COOKIE, cookie);
+            }
+            if let Some(value) = header {
+                request = request.header(csrf::HEADER, value);
+            }
+            let response = send(request.body(Body::empty()).unwrap()).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_hardened(&response);
+        }
     }
 }

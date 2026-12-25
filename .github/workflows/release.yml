@@ -25,6 +25,7 @@ jobs:
           - { name: web, context: ., target: web }
           - { name: worker, context: ., target: worker }
           - { name: migrate, context: ., target: migrate }
+          - { name: admin, context: ., target: admin }
           - { name: postgres, context: deploy/postgres, target: "" }
           - { name: caddy, context: deploy/caddy, target: "" }
     steps:

@@ -11,9 +11,20 @@ services:
   web:
     build: !reset null
     image: ${FEED_WEB_IMAGE:?set to name@sha256:digest}
+    environment:
+      FEED_PUBLIC_URL: https://${FEED_DOMAIN:?set to the public host name}
   worker:
     build: !reset null
     image: ${FEED_WORKER_IMAGE:?set to name@sha256:digest}
+    environment:
+      FEED_SMTP_HOST: ${FEED_SMTP_HOST:?set to the SMTP server}
+      FEED_SMTP_PORT: ${FEED_SMTP_PORT:?set to the SMTP port}
+      FEED_SMTP_SECURITY: ${FEED_SMTP_SECURITY:?set to implicit or starttls}
+      FEED_SMTP_USER: ${FEED_SMTP_USER:?set to the SMTP user}
+      FEED_MAIL_FROM: ${FEED_MAIL_FROM:?set to the sender address}
+  admin:
+    build: !reset null
+    image: ${FEED_ADMIN_IMAGE:?set to name@sha256:digest}
   migrate:
     build: !reset null
     image: ${FEED_MIGRATE_IMAGE:?set to name@sha256:digest}

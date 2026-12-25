@@ -7,11 +7,15 @@ publish.workspace = true
 
 [dependencies]
 feed-common.workspace = true
+feed-crypto.workspace = true
 secrecy.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
+feed-testing.workspace = true
 tokio.workspace = true
 
 [lints]

@@ -1,8 +1,10 @@
 //! The only crate allowed to contain `unsafe` or C.
 //!
-//! This is the build and calling convention that later shims (libsodium,
-//! libarchive) plug into. C is never trusted about lengths: the caller owns a
+//! `sodium` binds libsodium. The C shim below is the calling convention that
+//! further shims (libarchive) plug into. C is never trusted about lengths: the caller owns a
 //! zeroed buffer, and the reported size is checked before it is used.
+
+pub mod sodium;
 
 use std::ffi::c_int;
 

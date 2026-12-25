@@ -11,6 +11,12 @@ for name in postgres migrator web worker superadmin pgbouncer; do
     file="secrets/db_${name}_password"
     [[ -s $file ]] || openssl rand -hex 32 >"$file"
 done
+# Key ring for envelope encryption; the first line is the active key.
+[[ -s secrets/kek ]] || printf 'dev:%s\n' "$(openssl rand -base64 32)" >secrets/kek
+# Empty until you put your own credentials in; compose needs the files to exist.
+for name in smtp_password oauth_github_secret oauth_google_secret; do
+    [[ -e secrets/$name ]] || : >"secrets/$name"
+done
 rm -f secrets/pgbouncer_userlist
 printf '"feed_pgbouncer" "%s"\n' "$(<secrets/db_pgbouncer_password)" >secrets/pgbouncer_userlist
 chmod 0444 secrets/*

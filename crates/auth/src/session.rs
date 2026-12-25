@@ -1,0 +1,284 @@
+//! Signing in, and what a session may do afterwards.
+
+use feed_crypto::{Token, hash_credential};
+use feed_db::TenantTx;
+use secrecy::SecretString;
+use serde::Serialize;
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{Auth, AuthError, Client, normalise_email, throttle};
+
+/// A session ends this long after sign-in, however active it is.
+const LIFETIME: &str = "7 days";
+/// How long a password alone is good for while the second factor is awaited.
+const TOTP_WINDOW: &str = "5 minutes";
+const MAX_USER_AGENT: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, sqlx::Type)]
+#[serde(rename_all = "lowercase")]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+pub enum Role {
+    Owner,
+    Member,
+    Superadmin,
+}
+
+/// An authenticated request.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Session {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Uuid,
+    pub email: String,
+    pub role: Role,
+    pub totp_enabled: bool,
+    /// The password was right but the second factor is still missing.
+    pub awaiting_totp: bool,
+}
+
+impl Session {
+    /// Superadmins may do nothing but set up a second factor until they have one.
+    #[must_use]
+    pub fn must_enrol_totp(&self) -> bool {
+        self.role == Role::Superadmin && !self.totp_enabled
+    }
+}
+
+/// The result of a sign-in step.
+pub struct SignedIn {
+    pub token: Token,
+    pub awaiting_totp: bool,
+}
+
+/// A row in the user's list of sessions.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct SessionInfo {
+    pub id: Uuid,
+    pub user_agent: String,
+    pub ip: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen_at: OffsetDateTime,
+    pub current: bool,
+}
+
+impl Auth {
+    /// Checks a password. Unknown, unverified and password-less accounts are
+    /// indistinguishable from a wrong password.
+    ///
+    /// # Errors
+    /// [`AuthError::Credentials`], or [`AuthError::Throttled`].
+    pub async fn login(
+        &self,
+        email: &str,
+        password: &SecretString,
+        client: &Client,
+    ) -> Result<SignedIn, AuthError> {
+        let email = normalise_email(email).map_err(|_| AuthError::Credentials)?;
+        let ip = throttle::ip_subject(client.ip);
+        throttle::LOGIN_IP.attempt(&self.pool, &ip).await?;
+        throttle::LOGIN_EMAIL.attempt(&self.pool, &email).await?;
+
+        let tenant = self.tenant_for_email(&email).await?;
+        let account: Option<(Uuid, Option<String>)> = match tenant {
+            Some(tenant) => {
+                let mut tx = TenantTx::begin(&self.pool, tenant).await?;
+                sqlx::query_as("SELECT id, argon2_hash FROM app.users WHERE email = $1")
+                    .bind(&email)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            None => None,
+        };
+        // No connection is held here: hashing is slow on purpose.
+        let hash = account.as_ref().and_then(|(_, hash)| hash.as_deref());
+        let matches = self.hasher.verify(password, hash).await?;
+        let (Some(tenant), Some((user, _)), true) = (tenant, &account, matches) else {
+            tracing::info!(target: "audit", tenant = ?tenant, ip = %client.ip, "login failed");
+            return Err(AuthError::Credentials);
+        };
+
+        let mut tx = TenantTx::begin(&self.pool, tenant).await?;
+        // A reset may have replaced the password while it was being checked. The
+        // lock makes a reset that starts now wait, and then revoke this session.
+        let unchanged = sqlx::query(
+            "SELECT 1 FROM app.users WHERE id = $1 AND argon2_hash = $2 FOR NO KEY UPDATE",
+        )
+        .bind(user)
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if unchanged.is_none() {
+            return Err(AuthError::Credentials);
+        }
+        let signed_in = start_session(&mut tx, *user, client).await?;
+        tx.commit().await?;
+        throttle::LOGIN_EMAIL.clear(&self.pool, &email).await?;
+        throttle::LOGIN_IP.refund(&self.pool, &ip).await?;
+        tracing::info!(target: "audit", %tenant, %user, ip = %client.ip, "password accepted");
+        Ok(signed_in)
+    }
+
+    /// Resolves a session cookie, or `None` if it is unknown, expired or idle.
+    ///
+    /// # Errors
+    /// If the database is unavailable.
+    pub async fn authenticate(&self, token: &str) -> Result<Option<Session>, AuthError> {
+        let hash = hash_credential(token);
+        let tenant: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_session($1)")
+            .bind(hash)
+            .fetch_one(&self.pool)
+            .await?;
+        let Some(tenant) = tenant else {
+            return Ok(None);
+        };
+        let mut tx = TenantTx::begin(&self.pool, tenant).await?;
+        let session: Option<Session> = sqlx::query_as(
+            "SELECT s.id, s.tenant_id, s.user_id, u.email, u.role, s.awaiting_totp,
+                    u.totp_secret IS NOT NULL AS totp_enabled
+             FROM app.sessions s JOIN app.users u ON u.id = s.user_id
+             WHERE s.token_hash = $1 AND s.expires_at > now()
+               AND s.last_seen_at > now() - interval '12 hours'",
+        )
+        .bind(hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(session) = &session {
+            // Once a minute is precise enough, and spares a write per request.
+            sqlx::query(
+                "UPDATE app.sessions SET last_seen_at = now()
+                 WHERE id = $1 AND last_seen_at < now() - interval '1 minute'",
+            )
+            .bind(session.id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+        Ok(session)
+    }
+
+    /// The user's live sessions, most recently used first.
+    ///
+    /// # Errors
+    /// If the database is unavailable.
+    pub async fn sessions(&self, session: &Session) -> Result<Vec<SessionInfo>, AuthError> {
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        Ok(sqlx::query_as(
+            "SELECT id, user_agent, host(ip) AS ip, created_at, last_seen_at, id = $2 AS current
+             FROM app.sessions
+             WHERE user_id = $1 AND expires_at > now() AND NOT awaiting_totp
+               AND last_seen_at > now() - interval '12 hours'
+             ORDER BY last_seen_at DESC, id",
+        )
+        .bind(session.user_id)
+        .bind(session.id)
+        .fetch_all(&mut *tx)
+        .await?)
+    }
+
+    /// Ends one of the user's sessions, possibly the current one. Returns whether
+    /// it existed.
+    ///
+    /// # Errors
+    /// If the database is unavailable.
+    pub async fn revoke_session(&self, session: &Session, id: Uuid) -> Result<bool, AuthError> {
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        let deleted = sqlx::query("DELETE FROM app.sessions WHERE id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(session.user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(deleted == 1)
+    }
+
+    /// Ends all of the user's sessions, including the current one.
+    ///
+    /// # Errors
+    /// If the database is unavailable.
+    pub async fn revoke_all_sessions(&self, session: &Session) -> Result<(), AuthError> {
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        delete_sessions(&mut tx, session.user_id, None).await?;
+        tx.commit().await?;
+        let (tenant, user) = (session.tenant_id, session.user_id);
+        tracing::info!(target: "audit", %tenant, %user, "all sessions revoked");
+        Ok(())
+    }
+
+    pub(crate) async fn tenant_for_email(&self, email: &str) -> Result<Option<Uuid>, AuthError> {
+        Ok(sqlx::query_scalar("SELECT app.tenant_for_email($1)")
+            .bind(email)
+            .fetch_one(&self.pool)
+            .await?)
+    }
+}
+
+/// Creates a session for a user whose first factor was just accepted.
+pub(crate) async fn start_session(
+    tx: &mut TenantTx,
+    user: Uuid,
+    client: &Client,
+) -> Result<SignedIn, AuthError> {
+    let token = Token::generate();
+    let user_agent: String = client.user_agent.chars().take(MAX_USER_AGENT).collect();
+    let awaiting_totp: bool = sqlx::query_scalar(
+        "INSERT INTO app.sessions
+             (id, tenant_id, user_id, token_hash, awaiting_totp, user_agent, ip, expires_at)
+         SELECT $1, tenant_id, id, $2, totp_secret IS NOT NULL, $3, $4::inet,
+                now() + (CASE WHEN totp_secret IS NULL THEN $5 ELSE $6 END)::interval
+         FROM app.users WHERE id = $7
+         RETURNING awaiting_totp",
+    )
+    .bind(Uuid::new_v4())
+    .bind(token.hash())
+    .bind(user_agent)
+    .bind(client.ip.to_canonical().to_string())
+    .bind(LIFETIME)
+    .bind(TOTP_WINDOW)
+    .bind(user)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(SignedIn {
+        token,
+        awaiting_totp,
+    })
+}
+
+/// Gives a session a new token after its privileges changed, so that a token
+/// captured earlier is worthless.
+pub(crate) async fn rotate(tx: &mut TenantTx, session: Uuid) -> Result<Token, AuthError> {
+    let token = Token::generate();
+    let updated = sqlx::query(
+        "UPDATE app.sessions
+         SET token_hash = $1, awaiting_totp = false, last_seen_at = now(),
+             expires_at = now() + $2::interval
+         WHERE id = $3",
+    )
+    .bind(token.hash())
+    .bind(LIFETIME)
+    .bind(session)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    // Revoked by another request in the meantime.
+    if updated == 0 {
+        return Err(AuthError::Token);
+    }
+    Ok(token)
+}
+
+pub(crate) async fn delete_sessions(
+    tx: &mut TenantTx,
+    user: Uuid,
+    keep: Option<Uuid>,
+) -> Result<(), AuthError> {
+    sqlx::query("DELETE FROM app.sessions WHERE user_id = $1 AND id IS DISTINCT FROM $2")
+        .bind(user)
+        .bind(keep)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}

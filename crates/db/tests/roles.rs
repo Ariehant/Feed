@@ -3,57 +3,13 @@
 
 #![allow(clippy::unwrap_used, reason = "integration test")]
 
-use std::path::Path;
-
-use feed_db::{DbConfig, MIGRATOR};
-use secrecy::SecretString;
-use sqlx::{
-    AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row,
-    postgres::{PgPoolOptions, PgSslMode},
-};
-use tokio::sync::OnceCell;
+use feed_db::{MIGRATOR, TenantTx};
+use feed_testing::{connect, pool, pooled};
+use sqlx::{AssertSqlSafe, ConnectOptions, Connection, PgConnection, Row};
+use uuid::Uuid;
 
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 const RUNTIME_ROLES: [&str; 2] = ["feed_web", "feed_worker"];
-
-fn setting(key: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| panic!("{key} is unset; run scripts/test-db.sh"))
-}
-
-fn config(role: &str, port_key: &str) -> DbConfig {
-    let short = role.strip_prefix("feed_").unwrap();
-    let file = Path::new(&setting("FEED_TEST_SECRETS")).join(format!("db_{short}_password"));
-    DbConfig {
-        host: "127.0.0.1".to_owned(),
-        port: setting(port_key).parse().unwrap(),
-        name: "feed".to_owned(),
-        user: role.to_owned(),
-        password: SecretString::from(std::fs::read_to_string(file).unwrap().trim_end()),
-        ssl_mode: PgSslMode::Disable,
-        ssl_root_cert: None,
-        max_connections: 1,
-    }
-}
-
-/// Connects to Postgres directly, with migrations applied.
-async fn connect(role: &str) -> PgConnection {
-    static MIGRATED: OnceCell<()> = OnceCell::const_new();
-    MIGRATED
-        .get_or_init(|| async {
-            let mut migrator = direct("feed_migrator").await;
-            MIGRATOR.run(&mut migrator).await.unwrap();
-        })
-        .await;
-    direct(role).await
-}
-
-async fn direct(role: &str) -> PgConnection {
-    config(role, "FEED_TEST_PG_PORT")
-        .connect_options()
-        .connect()
-        .await
-        .unwrap()
-}
 
 async fn run(connection: &mut PgConnection, sql: &str) -> Result<(), sqlx::Error> {
     sqlx::raw_sql(AssertSqlSafe(sql.to_owned()))
@@ -92,6 +48,7 @@ async fn runtime_roles_cannot_change_the_schema() {
             "CREATE ROLE injected",
             "SET ROLE feed_superadmin",
             "SET ROLE feed_migrator",
+            "SET ROLE feed_resolver",
         ] {
             assert_denied(role, sql).await;
         }
@@ -118,6 +75,19 @@ async fn new_tables_are_unreachable_until_granted() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
+async fn the_web_role_cannot_choose_anyones_role() {
+    for sql in [
+        "UPDATE app.users SET role = 'superadmin'",
+        "INSERT INTO app.users (id, tenant_id, email, role)
+         VALUES (gen_random_uuid(), gen_random_uuid(), 'x@example.com', 'superadmin')",
+        "UPDATE app.tenants SET plan = 'team'",
+    ] {
+        assert_denied("feed_web", sql).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
 async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
     let mut connection = connect("feed_web").await;
     let rows = sqlx::query(
@@ -134,6 +104,7 @@ async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
     let expected = [
         ("feed_migrator", false),
         ("feed_pgbouncer", false),
+        ("feed_resolver", false),
         ("feed_superadmin", true),
         ("feed_web", false),
         ("feed_worker", false),
@@ -198,40 +169,31 @@ async fn migrations_are_idempotent() {
 #[ignore = "needs scripts/test-db.sh"]
 async fn pool_admits_only_runtime_roles() {
     for role in RUNTIME_ROLES {
-        let options = config(role, "FEED_TEST_POOL_PORT").connect_options();
+        let options = pooled(role).connect_options();
         let mut connection = options.connect().await.unwrap();
         connection.ping().await.unwrap();
     }
     for role in ["feed_superadmin", "feed_migrator"] {
-        let options = config(role, "FEED_TEST_POOL_PORT").connect_options();
+        let options = pooled(role).connect_options();
         assert!(options.connect().await.is_err(), "{role} got through");
     }
 }
 
-/// The property tenant isolation will rest on: with transaction pooling, a
-/// tenant id set by one request must be gone when the next request reuses the
-/// same server connection.
+/// Server connections are shared between requests, so a tenant id that outlived
+/// its transaction would hand one tenant's data to whoever comes next. Commits,
+/// because a rollback would undo even a session-wide setting.
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
-async fn transaction_local_settings_do_not_leak_through_the_pool() {
+async fn the_tenant_does_not_outlive_its_transaction() {
     const READ: &str =
         "SELECT coalesce(current_setting('app.tenant_id', true), ''), pg_backend_pid()";
-    let options = config("feed_web", "FEED_TEST_POOL_PORT").connect_options();
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .unwrap();
+    let pool = pool("feed_web").await;
+    let tenant = Uuid::new_v4();
 
-    let mut first = pool.begin().await.unwrap();
-    sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-        .bind("tenant-a")
-        .execute(&mut *first)
-        .await
-        .unwrap();
-    let inside: (String, i32) = sqlx::query_as(READ).fetch_one(&mut *first).await.unwrap();
-    first.commit().await.unwrap();
-    assert_eq!(inside.0, "tenant-a");
+    let mut tx = TenantTx::begin(&pool, tenant).await.unwrap();
+    let inside: (String, i32) = sqlx::query_as(READ).fetch_one(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(inside.0, tenant.to_string());
 
     // Other tests share the pooler, so retry until the same backend comes back.
     for _ in 0..100 {

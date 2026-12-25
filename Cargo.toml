@@ -11,23 +11,53 @@ publish = false
 [workspace.dependencies]
 feed-common = { path = "crates/common" }
 feed-db = { path = "crates/db" }
+feed-auth = { path = "crates/auth" }
+feed-crypto = { path = "crates/crypto" }
+feed-ffi = { path = "crates/ffi" }
+feed-mail = { path = "crates/mail" }
+feed-testing = { path = "crates/testing" }
 
 anyhow = "1.0.105"
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["form", "http1", "json", "query", "tokio"] }
+axum-extra = { version = "0.12.7", default-features = false, features = ["cookie"] }
+data-encoding = "2.11.1"
+getrandom = "0.4.4"
+hmac = "0.13.0"
+lettre = { version = "0.11.26", default-features = false, features = [
+    "builder",
+    "pool",
+    "aws-lc-rs",
+    "smtp-transport",
+    "tokio1-rustls",
+    "webpki-roots",
+] }
+libsodium-sys-stable = "1.25.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["form", "json", "query", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+time = { version = "0.3.55", features = ["formatting", "serde"] }
+url = "2.5.9"
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
+zeroize = "1.9.2"
 cc = "1.15.0"
-secrecy = "0.10.3"
+secrecy = { version = "0.10.3", features = ["serde"] }
 serde_json = "1.0.157"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "macros",
     "migrate",
     "postgres",
     "runtime-tokio",
-    "tls-rustls-ring-webpki",
+    "time",
+    "uuid",
+    "tls-rustls-aws-lc-rs",
 ] }
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+tokio = { version = "1.55.0", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5.3", features = ["util"] }
-tower-http = { version = "0.7.1", features = ["limit", "timeout", "trace"] }
+tower-http = { version = "0.7.1", features = ["limit", "set-header", "timeout", "trace"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 
@@ -50,3 +80,9 @@ strip = "symbols"
 
 [profile.dev]
 debug = "line-tables-only"
+
+# Password hashing is deliberately slow; unoptimised it is unusable.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

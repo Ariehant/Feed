@@ -1,4 +1,8 @@
-//! Postgres access: connection settings, pools and embedded migrations.
+//! Postgres access: connection settings, pools and embedded migrations,
+//! tenant-scoped transactions and the key store.
+
+pub mod keystore;
+mod tenant;
 
 use std::time::Duration;
 
@@ -9,6 +13,8 @@ use sqlx::{
     migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
+
+pub use tenant::TenantTx;
 
 /// Embedded at compile time, so an image always carries exactly the schema it
 /// was built against.

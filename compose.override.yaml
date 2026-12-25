@@ -1,0 +1,13 @@
+# Local additions. Compose reads this file only when no -f is given, so it never
+# reaches production.
+services:
+  # Catches all outgoing mail; read it at http://localhost:8025.
+  mail:
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    ports: ["127.0.0.1:${FEED_MAIL_PORT:-8025}:8025"]
+    networks: [egress]

@@ -4,6 +4,7 @@
 --   feed_web         HTTP application; subject to row level security
 --   feed_worker      background jobs; subject to row level security
 --   feed_superadmin  bypasses row level security; not reachable via pgBouncer
+--   feed_resolver    owns the credential-to-tenant lookup functions; cannot log in
 --   feed_pgbouncer   may only look up the two pooled roles' password verifiers
 
 \set ON_ERROR_STOP on
@@ -18,6 +19,10 @@ CREATE ROLE feed_web        LOGIN PASSWORD :'web_pw';
 CREATE ROLE feed_worker     LOGIN PASSWORD :'worker_pw';
 CREATE ROLE feed_superadmin LOGIN BYPASSRLS PASSWORD :'superadmin_pw';
 CREATE ROLE feed_pgbouncer  LOGIN PASSWORD :'pgbouncer_pw';
+
+CREATE ROLE feed_resolver   NOLOGIN;
+-- Lets migrations hand functions to feed_resolver without gaining its access.
+GRANT feed_resolver TO feed_migrator WITH INHERIT FALSE, SET TRUE;
 
 ALTER ROLE feed_web        SET search_path = app;
 ALTER ROLE feed_worker     SET search_path = app;

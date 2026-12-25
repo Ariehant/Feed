@@ -1,4 +1,5 @@
-# Local stack, built from source. Run scripts/dev-secrets.sh once first.
+# The stack, built from source. Run scripts/dev-secrets.sh once first. Plain
+# `docker compose` commands add compose.override.yaml, for local use.
 # Production layers compose.prod.yaml on top.
 name: feed
 
@@ -40,8 +41,16 @@ services:
       FEED_DB_PORT: 6432
       FEED_DB_USER: feed_web
       FEED_DB_PASSWORD_FILE: /run/secrets/db_web_password
-    secrets: [db_web_password]
-    networks: [frontend, pool]
+      FEED_PUBLIC_URL: ${FEED_PUBLIC_URL:-https://localhost}
+      FEED_KEK_FILE: /run/secrets/kek
+      # A provider is offered once its client id is set.
+      FEED_OAUTH_GITHUB_CLIENT_ID: ${FEED_OAUTH_GITHUB_CLIENT_ID:-}
+      FEED_OAUTH_GITHUB_CLIENT_SECRET_FILE: /run/secrets/oauth_github_secret
+      FEED_OAUTH_GOOGLE_CLIENT_ID: ${FEED_OAUTH_GOOGLE_CLIENT_ID:-}
+      FEED_OAUTH_GOOGLE_CLIENT_SECRET_FILE: /run/secrets/oauth_google_secret
+    secrets: [db_web_password, kek, oauth_github_secret, oauth_google_secret]
+    # egress: the breached-password list and the OAuth providers.
+    networks: [frontend, pool, egress]
     depends_on: &needs-schema
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
@@ -56,7 +65,15 @@ services:
       FEED_DB_PORT: 6432
       FEED_DB_USER: feed_worker
       FEED_DB_PASSWORD_FILE: /run/secrets/db_worker_password
-    secrets: [db_worker_password]
+      FEED_KEK_FILE: /run/secrets/kek
+      # Defaults to the local mail catcher in compose.override.yaml.
+      FEED_SMTP_HOST: ${FEED_SMTP_HOST:-mail}
+      FEED_SMTP_PORT: ${FEED_SMTP_PORT:-1025}
+      FEED_SMTP_SECURITY: ${FEED_SMTP_SECURITY:-none}
+      FEED_SMTP_USER: ${FEED_SMTP_USER:-}
+      FEED_SMTP_PASSWORD_FILE: /run/secrets/smtp_password
+      FEED_MAIL_FROM: ${FEED_MAIL_FROM:-Feed <feed@localhost.localdomain>}
+    secrets: [db_worker_password, kek, smtp_password]
     networks: [pool, egress]
     depends_on: *needs-schema
 
@@ -73,6 +90,22 @@ services:
     networks: [data]
     depends_on:
       postgres: { condition: service_healthy }
+
+  # docker compose run --rm admin <command>
+  admin:
+    <<: *hardened
+    restart: "no"
+    profiles: [admin]
+    build: { context: ., target: admin }
+    environment:
+      <<: *db-env
+      FEED_DB_HOST: postgres
+      FEED_DB_USER: feed_superadmin
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_superadmin_password
+      FEED_KEK_FILE: /run/secrets/kek
+    secrets: [db_superadmin_password, kek]
+    networks: [data]
+    depends_on: { postgres: { condition: service_healthy } }
 
   pgbouncer:
     <<: *hardened
@@ -128,10 +161,14 @@ volumes:
   postgres-data:
 
 secrets:
-  db_postgres_password: { file: ./secrets/db_postgres_password }
-  db_migrator_password: { file: ./secrets/db_migrator_password }
-  db_web_password: { file: ./secrets/db_web_password }
-  db_worker_password: { file: ./secrets/db_worker_password }
-  db_superadmin_password: { file: ./secrets/db_superadmin_password }
-  db_pgbouncer_password: { file: ./secrets/db_pgbouncer_password }
-  pgbouncer_userlist: { file: ./secrets/pgbouncer_userlist }
+  db_postgres_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_postgres_password" }
+  db_migrator_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_migrator_password" }
+  db_web_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_web_password" }
+  db_worker_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_worker_password" }
+  db_superadmin_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_superadmin_password" }
+  db_pgbouncer_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_pgbouncer_password" }
+  kek: { file: "${FEED_SECRETS_DIR:-./secrets}/kek" }
+  smtp_password: { file: "${FEED_SECRETS_DIR:-./secrets}/smtp_password" }
+  oauth_github_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_github_secret" }
+  oauth_google_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_google_secret" }
+  pgbouncer_userlist: { file: "${FEED_SECRETS_DIR:-./secrets}/pgbouncer_userlist" }

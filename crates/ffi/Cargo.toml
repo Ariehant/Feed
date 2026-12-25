@@ -7,7 +7,9 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+libsodium-sys-stable.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 cc.workspace = true

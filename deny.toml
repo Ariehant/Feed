@@ -16,6 +16,7 @@ deny = ["native-tls", "openssl", "openssl-sys"]
 
 [licenses]
 allow = [
+    "0BSD",
     "Apache-2.0",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",

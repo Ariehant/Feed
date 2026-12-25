@@ -6,7 +6,8 @@ cd "$(dirname "$0")/.."
 
 export FEED_DOMAIN=localhost FEED_HTTPS_PORT=${FEED_SMOKE_PORT:-58443}
 base="https://localhost:$FEED_HTTPS_PORT"
-files=(-f compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
+export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
+files=(-f compose.yaml -f compose.override.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
 
 compose() { docker compose --project-name feed-smoke "${files[@]}" "$@"; }
@@ -31,9 +32,43 @@ wait_for_status() {
     fail "/healthz is $got, expected $1"
 }
 
+# Prints the name of the first secret that occurs in a file.
+find_secret() {
+    local name
+    for name in secrets/db_* secrets/kek; do
+        if grep --quiet --fixed-strings -- "$(cut -d: -f2 "$name")" "$1"; then
+            echo "$name"
+            return 0
+        fi
+    done
+    return 1
+}
+# api <method> <path> [json]: calls the auth API like a browser would.
+api() {
+    curl --noproxy '*' --silent --show-error --fail-with-body --max-time 20 --cacert "$work/ca.crt" \
+        --cookie "$work/cookies" --cookie-jar "$work/cookies" --request "$1" \
+        --header "x-csrf-token: ${csrf:-}" --header 'content-type: application/json' \
+        ${3:+--data "$3"} "$base/api/auth$2"
+}
+# mailed_token <subject>: waits for a mail and prints the token in its link.
+mailed_token() {
+    local mail="http://127.0.0.1:$FEED_MAIL_PORT/api/v1" id
+    for _ in {1..20}; do
+        id=$(curl --noproxy '*' --silent "$mail/messages" |
+            jq --raw-output --arg subject "$1" 'first(.messages[] | select(.Subject == $subject) | .ID) // empty')
+        if [[ -n $id ]]; then
+            curl --noproxy '*' --silent "$mail/message/$id" | jq --raw-output .Text | grep --only-matching --perl-regexp '#token=\K\S+'
+            return
+        fi
+        sleep 1
+    done
+    fail "no mail titled '$1' arrived"
+}
+
 scripts/dev-secrets.sh
 down
-compose up --detach --build --wait web worker caddy
+compose --profile admin build
+compose up --detach --wait web worker caddy mail
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -66,20 +101,54 @@ for id in $(compose ps --all --quiet); do
           and .HostConfig.ReadonlyRootfs
           and .HostConfig.CapDrop == ["ALL"]
           and (.HostConfig.SecurityOpt | index("no-new-privileges:true") != null)
-          and ([.HostConfig.PortBindings // {} | keys[]] == (if $service == "caddy" then ["443/tcp"] else [] end))' \
+          and ([.HostConfig.PortBindings // {} | keys[]] == (if $service == "caddy" then ["443/tcp"]
+                                                                  elif $service == "mail" then ["8025/tcp"] else [] end))' \
         >/dev/null || fail "container is not hardened: $(docker inspect --format '{{.Name}}' "$id")"
     docker inspect "$id" >"$work/inspect"
-    for secret in secrets/db_*; do
-        if grep --quiet --fixed-strings "$(<"$secret")" "$work/inspect"; then fail "$secret is visible in docker inspect"; fi
-    done
+    if leak=$(find_secret "$work/inspect"); then fail "$leak is visible in docker inspect"; fi
 done
 pass "containers are non-root, read-only, capability-free, and only 443 is published"
 
+email=smoke@example.com
+password=$(openssl rand -hex 16)
+login() { api POST /login "$(jq --null-input --arg e "$email" --arg p "$1" '{email: $e, password: $p}')"; }
+csrf=$(api GET /csrf | jq --raw-output .token)
+api POST /signup "$(jq --null-input --arg e "$email" --arg p "$password" '{email: $e, password: $p}')"
+token=$(mailed_token "Confirm your email address")
+api POST /verify-email "{\"token\": \"$token\"}"
+login "$password" >/dev/null
+[[ $(api GET /me | jq --raw-output .email) == "$email" ]] || fail "login did not work"
+pass "signup, emailed link and login work"
+
+# Rotate the master key: add a new one, re-wrap, then drop the old one.
+mkdir -m 0700 "$work/secrets"
+cp secrets/* "$work/secrets/"
+chmod u+w "$work/secrets/kek"
+new_key="new:$(openssl rand -base64 32)"
+printf '%s\n%s\n' "$new_key" "$(<secrets/kek)" >"$work/secrets/kek"
+FEED_SECRETS_DIR=$work/secrets compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewrap")"
+printf '%s\n' "$new_key" >"$work/secrets/kek"
+FEED_SECRETS_DIR=$work/secrets compose up --detach --wait --force-recreate web worker 2>/dev/null
+wait_for_status 200
+api POST /password/forgot "{\"email\": \"$email\"}"
+token=$(mailed_token "Reset your password")
+password=$(openssl rand -hex 16)
+api POST /password/reset "$(jq --null-input --arg t "$token" --arg p "$password" '{token: $t, password: $p}')"
+login "$password" >/dev/null
+pass "tenant data survives rotation of the master key"
+
+compose run --rm admin grant-superadmin "$email" >"$work/grant" 2>&1 || fail "$(<"$work/grant")"
+if api GET /me >/dev/null 2>&1; then fail "promotion left a session alive"; fi
+login "$password" >/dev/null
+[[ $(api GET /me | jq .totp_enrolment_required) == true ]] || fail "superadmin without a second factor"
+pass "a new superadmin must enrol a second factor"
+
 compose logs >"$work/logs" 2>&1
-for secret in secrets/db_*; do
-    if grep --quiet --fixed-strings "$(<"$secret")" "$work/logs"; then fail "$secret is in the logs"; fi
-done
-pass "no credentials in logs"
+if leak=$(find_secret "$work/logs"); then fail "$leak is in the logs"; fi
+if grep --quiet --fixed-strings -e "$token" -e "$password" -e "$email" "$work/logs"; then
+    fail "a token, password or address is in the logs"
+fi
+pass "no credentials or addresses in logs"
 
 rss=$(docker stats --no-stream --format '{{.MemUsage}}' "$(compose ps --quiet worker)")
 mib=$(awk '{ v = $1; if (v ~ /GiB/) m = 1024; else if (v ~ /MiB/) m = 1; else m = 0; sub(/[A-Za-z]+/, "", v); print int(v * m + 0.999) }' <<<"$rss")
