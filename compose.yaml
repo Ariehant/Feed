@@ -1,0 +1,137 @@
+# Local stack, built from source. Run scripts/dev-secrets.sh once first.
+# Production layers compose.prod.yaml on top.
+name: feed
+
+x-hardened: &hardened
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+x-db-env: &db-env
+  FEED_DB_NAME: feed
+  # Postgres is only reachable over a host-local internal bridge. If it ever
+  # moves to another machine, delete this line to get verify-full.
+  FEED_DB_SSLMODE: disable
+
+services:
+  caddy:
+    <<: *hardened
+    build: deploy/caddy
+    environment:
+      FEED_DOMAIN: ${FEED_DOMAIN:-localhost}
+    ports: ["${FEED_HTTPS_PORT:-443}:443"]
+    volumes: ["caddy-data:/data", "caddy-config:/config"]
+    networks: [public, frontend]
+    depends_on:
+      web: { condition: service_healthy }
+
+  web:
+    <<: *hardened
+    build: { context: ., target: web }
+    environment:
+      <<: *db-env
+      FEED_BIND: 0.0.0.0:8080
+      FEED_DB_HOST: pgbouncer
+      FEED_DB_PORT: 6432
+      FEED_DB_USER: feed_web
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_web_password
+    secrets: [db_web_password]
+    networks: [frontend, pool]
+    depends_on: &needs-schema
+      migrate: { condition: service_completed_successfully }
+      pgbouncer: { condition: service_healthy }
+
+  worker:
+    <<: *hardened
+    build: { context: ., target: worker }
+    environment:
+      <<: *db-env
+      FEED_BIND: 127.0.0.1:8080
+      FEED_DB_HOST: pgbouncer
+      FEED_DB_PORT: 6432
+      FEED_DB_USER: feed_worker
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_worker_password
+    secrets: [db_worker_password]
+    networks: [pool, egress]
+    depends_on: *needs-schema
+
+  migrate:
+    <<: *hardened
+    restart: "no"
+    build: { context: ., target: migrate }
+    environment:
+      <<: *db-env
+      FEED_DB_HOST: postgres
+      FEED_DB_USER: feed_migrator
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_migrator_password
+    secrets: [db_migrator_password]
+    networks: [data]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  pgbouncer:
+    <<: *hardened
+    image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
+    # The image's own entrypoint writes credentials to disk and logs its config.
+    entrypoint: ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
+    command: []
+    volumes: ["./deploy/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro"]
+    secrets: [pgbouncer_userlist]
+    networks: [data, pool]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "feed_web", "-d", "feed"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    <<: *hardened
+    build: deploy/postgres
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_postgres_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=peer --data-checksums
+    shm_size: 256m
+    tmpfs: ["/tmp", "/run/postgresql:uid=999,gid=999,mode=0775"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    secrets:
+      - db_postgres_password
+      - db_migrator_password
+      - db_web_password
+      - db_worker_password
+      - db_superadmin_password
+      - db_pgbouncer_password
+    networks: [data]
+    healthcheck:
+      # Over TCP: during first-time setup the server only listens on its socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+networks:
+  public:
+  egress:
+  frontend: { internal: true }
+  pool: { internal: true }
+  data: { internal: true }
+
+volumes:
+  caddy-data:
+  caddy-config:
+  postgres-data:
+
+secrets:
+  db_postgres_password: { file: ./secrets/db_postgres_password }
+  db_migrator_password: { file: ./secrets/db_migrator_password }
+  db_web_password: { file: ./secrets/db_web_password }
+  db_worker_password: { file: ./secrets/db_worker_password }
+  db_superadmin_password: { file: ./secrets/db_superadmin_password }
+  db_pgbouncer_password: { file: ./secrets/db_pgbouncer_password }
+  pgbouncer_userlist: { file: ./secrets/pgbouncer_userlist }

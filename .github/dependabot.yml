@@ -1,0 +1,25 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
+    groups:
+      minor-and-patch: { update-types: [minor, patch] }
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directories: [/, /deploy/postgres, /deploy/caddy]
+    schedule: { interval: weekly }
+    ignore:
+      # A Postgres major upgrade needs a data migration, not a version bump.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }

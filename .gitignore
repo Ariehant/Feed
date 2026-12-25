@@ -1,0 +1,9 @@
+/target
+/secrets/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cdx.json
+/sbom/

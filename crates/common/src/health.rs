@@ -1,0 +1,116 @@
+//! The `/healthz` endpoint, and the client that container healthchecks use
+//! (the runtime image has no shell or curl).
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    time::Duration,
+};
+
+use axum::{Json, Router, http::StatusCode, response::IntoResponse, routing::get};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+
+const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Serves `/healthz`: 200 when `check` succeeds, 503 when it fails or stalls.
+/// The body never says why; the reason belongs in the logs.
+pub fn router<F, Fut>(check: F) -> Router
+where
+    F: Fn() -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = bool> + Send + 'static,
+{
+    Router::new().route(
+        "/healthz",
+        get(move || {
+            let result = timeout(CHECK_TIMEOUT, check());
+            async move {
+                let (code, status) = if result.await.unwrap_or(false) {
+                    (StatusCode::OK, "ok")
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+                };
+                (code, Json(serde_json::json!({ "status": status }))).into_response()
+            }
+        }),
+    )
+}
+
+/// Asks the service listening on `bind` for its health.
+///
+/// # Errors
+/// If the service is unreachable, too slow, or answers anything but 200.
+pub async fn probe(bind: SocketAddr) -> io::Result<()> {
+    timeout(PROBE_TIMEOUT, probe_inner(loopback_for(bind)))
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+}
+
+async fn probe_inner(target: SocketAddr) -> io::Result<()> {
+    const EXPECTED: &[u8] = b"HTTP/1.1 200 ";
+    let mut stream = TcpStream::connect(target).await?;
+    stream
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut head = [0; EXPECTED.len()];
+    stream.read_exact(&mut head).await?;
+    if head == EXPECTED {
+        Ok(())
+    } else {
+        Err(io::Error::other("service reports unhealthy"))
+    }
+}
+
+/// A wildcard bind address is not a connectable one.
+fn loopback_for(bind: SocketAddr) -> SocketAddr {
+    let ip = match bind.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
+        IpAddr::V6(ip) if ip.is_unspecified() => Ipv6Addr::LOCALHOST.into(),
+        ip => ip,
+    };
+    SocketAddr::new(ip, bind.port())
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    async fn serve(router: Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probe_accepts_a_healthy_service() {
+        let addr = serve(router(|| async { true })).await;
+        probe(addr).await.unwrap();
+        probe(SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), addr.port()))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_failing_and_stalled_checks() {
+        let failing = serve(router(|| async { false })).await;
+        let stalled = serve(router(std::future::pending)).await;
+        let (failing, stalled) = tokio::join!(probe(failing), probe(stalled));
+        assert_eq!(failing.unwrap_err().kind(), io::ErrorKind::Other);
+        assert_eq!(stalled.unwrap_err().kind(), io::ErrorKind::Other);
+    }
+
+    #[tokio::test]
+    async fn probe_rejects_an_absent_service() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        assert!(probe(addr).await.is_err());
+    }
+}

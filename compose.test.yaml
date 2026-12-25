@@ -1,0 +1,12 @@
+# Used by scripts/test-db.sh: exposes the databases on loopback, keeps no data.
+name: feed-test
+services:
+  postgres:
+    ports: ["127.0.0.1:${FEED_TEST_PG_PORT:-55432}:5432"]
+    networks: [data, host-access]
+    command: ["postgres", "-c", "fsync=off"]
+  pgbouncer:
+    ports: ["127.0.0.1:${FEED_TEST_POOL_PORT:-56432}:6432"]
+    networks: [data, pool, host-access]
+networks:
+  host-access:

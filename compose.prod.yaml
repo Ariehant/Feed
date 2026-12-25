@@ -1,0 +1,22 @@
+# docker compose -f compose.yaml -f compose.prod.yaml up -d
+#
+# Runs released images only. Every reference must be a digest, as printed by the
+# release workflow; verify its signature first (see README).
+services:
+  caddy:
+    build: !reset null
+    image: ${FEED_CADDY_IMAGE:?set to name@sha256:digest}
+    environment:
+      FEED_DOMAIN: ${FEED_DOMAIN:?set to the public host name}
+  web:
+    build: !reset null
+    image: ${FEED_WEB_IMAGE:?set to name@sha256:digest}
+  worker:
+    build: !reset null
+    image: ${FEED_WORKER_IMAGE:?set to name@sha256:digest}
+  migrate:
+    build: !reset null
+    image: ${FEED_MIGRATE_IMAGE:?set to name@sha256:digest}
+  postgres:
+    build: !reset null
+    image: ${FEED_POSTGRES_IMAGE:?set to name@sha256:digest}

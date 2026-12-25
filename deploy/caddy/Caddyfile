@@ -1,0 +1,23 @@
+{
+	admin off
+	skip_install_trust
+	# No plaintext listener at all, not even one that redirects. Certificates
+	# are issued over port 443 with the TLS-ALPN-01 challenge.
+	auto_https disable_redirects
+	servers {
+		protocols h1 h2
+	}
+}
+
+https://{$FEED_DOMAIN} {
+	tls {
+		protocols tls1.2 tls1.3
+	}
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+		-Via
+	}
+	encode zstd gzip
+	reverse_proxy web:8080
+}
