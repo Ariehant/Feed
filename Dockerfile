@@ -23,6 +23,8 @@ COPY --from=build /out/feed-admin /feed-admin
 ENTRYPOINT ["/feed-admin"]
 
 FROM runtime AS worker
+# glibc would otherwise keep what a large document needed, once per thread.
+ENV MALLOC_ARENA_MAX=2 MALLOC_TRIM_THRESHOLD_=1048576 MALLOC_MMAP_THRESHOLD_=262144
 COPY --from=build /out/feed-worker /feed-worker
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s CMD ["/feed-worker", "healthcheck"]
 ENTRYPOINT ["/feed-worker"]

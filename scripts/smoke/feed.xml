@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Smoke test</title>
+    <item>
+      <guid>smoke-1</guid>
+      <link>http://feeds.example.com/advisory?utm_source=rss</link>
+      <title>Smoke advisory</title>
+      <description><![CDATA[<p>Found by the <b>smoke</b> test</p><script>evil()</script>]]></description>
+      <pubDate>Fri, 25 Dec 2026 11:04:05 GMT</pubDate>
+    </item>
+  </channel>
+</rss>

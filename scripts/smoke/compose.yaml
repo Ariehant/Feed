@@ -1,0 +1,21 @@
+# Used by scripts/smoke.sh. The worker refuses private addresses, and that must
+# stay switched on while testing it. So this server has two: one from a public
+# range, on a network that leads nowhere, and an ordinary private one.
+services:
+  feeds:
+    build: deploy/caddy
+    command: ["caddy", "file-server", "--root", "/srv", "--listen", ":80", "--access-log"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./scripts/smoke:/srv:ro"]
+    networks:
+      fake-internet: { aliases: [feeds.example.com] }
+      storage: { aliases: [inside.example.com] }
+  worker:
+    networks: [fake-internet]
+
+networks:
+  fake-internet:
+    internal: true
+    ipam: { config: [{ subnet: 11.250.0.0/24 }] }

@@ -5,6 +5,7 @@ mod cookies;
 mod csrf;
 mod error;
 mod extract;
+mod feeds;
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,6 +17,8 @@ use axum::{
     response::Response,
 };
 use feed_auth::{Auth, oauth::Provider};
+use feed_crypto::KeyRing;
+use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
 const MAX_REQUEST_BODY: usize = 1024 * 1024;
@@ -45,11 +48,15 @@ const SECURITY_HEADERS: [(HeaderName, &str); 5] = [
 pub struct AppState {
     pub auth: Auth,
     pub providers: Vec<Provider>,
+    pub pool: PgPool,
+    pub ring: Arc<KeyRing>,
 }
 
 /// The JSON API.
 pub fn api(state: Arc<AppState>) -> Router {
-    Router::new().nest("/api/auth", api::router(state))
+    Router::new()
+        .nest("/api/auth", api::router(state.clone()))
+        .merge(feeds::router(state))
 }
 
 /// Wraps `routes` in the middleware every endpoint must have.

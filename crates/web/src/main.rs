@@ -42,12 +42,14 @@ async fn main() -> anyhow::Result<()> {
     let state = AppState {
         auth: Auth::new(
             pool.clone(),
-            ring,
+            ring.clone(),
             http,
             BreachList::new(BreachList::PUBLIC),
             public_url,
         )?,
         providers: providers(&env)?,
+        pool: pool.clone(),
+        ring,
     };
 
     let checked = pool.clone();

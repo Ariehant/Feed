@@ -3,6 +3,8 @@
 //! `scripts/test-db.sh`.
 #![allow(clippy::unwrap_used, reason = "integration test")]
 
+mod feeds;
+
 use std::{
     collections::HashMap,
     sync::{Arc, LazyLock},
@@ -111,6 +113,8 @@ impl Server {
                 provider(ProviderKind::GitHub, ""),
                 provider(ProviderKind::Google, "/user"),
             ],
+            pool: pool("feed_web").await,
+            ring: key_ring(),
         };
         Self {
             app: feed_web::app(feed_web::api(Arc::new(state))),
@@ -186,7 +190,11 @@ impl Browser {
             .collect();
         let request = Request::builder()
             .method(method)
-            .uri(format!("/api/auth{path}"))
+            .uri(if path.starts_with("/api/") {
+                path.to_owned()
+            } else {
+                format!("/api/auth{path}")
+            })
             .header(header::COOKIE, cookies.join("; "))
             .header(header::USER_AGENT, "test browser")
             .header("x-forwarded-for", format!("203.0.113.1, {}", self.ip))

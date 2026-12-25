@@ -58,6 +58,8 @@ services:
   worker:
     <<: *hardened
     build: { context: ., target: worker }
+    # Hostile feeds take it to about 90 MiB.
+    mem_limit: 256m
     environment:
       <<: *db-env
       FEED_BIND: 127.0.0.1:8080
@@ -73,7 +75,18 @@ services:
       FEED_SMTP_USER: ${FEED_SMTP_USER:-}
       FEED_SMTP_PASSWORD_FILE: /run/secrets/smtp_password
       FEED_MAIL_FROM: ${FEED_MAIL_FROM:-Feed <feed@localhost.localdomain>}
-    secrets: [db_worker_password, kek, smtp_password]
+      # Nothing is fetched until this is set. Site owners see it.
+      FEED_CRAWLER_CONTACT_URL: ${FEED_CRAWLER_CONTACT_URL:-}
+      FEED_EGRESS_BYTES_PER_SECOND: ${FEED_EGRESS_BYTES_PER_SECOND:-}
+      FEED_RSSHUB_URL: ${FEED_RSSHUB_URL:-}
+      # Defaults to the local store in compose.override.yaml.
+      FEED_S3_ENDPOINT: ${FEED_S3_ENDPOINT:-http://objects:7070}
+      FEED_S3_REGION: ${FEED_S3_REGION:-us-east-1}
+      FEED_S3_BUCKET: ${FEED_S3_BUCKET:-feed}
+      FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:-feed}
+      FEED_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_access_key
+      FEED_S3_SSE: ${FEED_S3_SSE:-}
+    secrets: [db_worker_password, kek, smtp_password, s3_secret_access_key]
     networks: [pool, egress]
     depends_on: *needs-schema
 
@@ -171,4 +184,5 @@ secrets:
   smtp_password: { file: "${FEED_SECRETS_DIR:-./secrets}/smtp_password" }
   oauth_github_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_github_secret" }
   oauth_google_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_google_secret" }
+  s3_secret_access_key: { file: "${FEED_SECRETS_DIR:-./secrets}/s3_secret_access_key" }
   pgbouncer_userlist: { file: "${FEED_SECRETS_DIR:-./secrets}/pgbouncer_userlist" }

@@ -11,3 +11,27 @@ services:
     tmpfs: [/tmp]
     ports: ["127.0.0.1:${FEED_MAIL_PORT:-8025}:8025"]
     networks: [egress]
+
+  # Object storage, in a volume.
+  objects:
+    build: deploy/objects
+    environment:
+      ROOT_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:-feed}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    volumes: ["objects-data:/data"]
+    secrets: [s3_secret_access_key]
+    networks: [storage]
+
+  worker:
+    networks: [storage]
+    depends_on:
+      objects: { condition: service_started }
+
+networks:
+  storage: { internal: true }
+
+volumes:
+  objects-data:

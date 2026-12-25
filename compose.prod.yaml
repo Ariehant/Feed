@@ -22,6 +22,12 @@ services:
       FEED_SMTP_SECURITY: ${FEED_SMTP_SECURITY:?set to implicit or starttls}
       FEED_SMTP_USER: ${FEED_SMTP_USER:?set to the SMTP user}
       FEED_MAIL_FROM: ${FEED_MAIL_FROM:?set to the sender address}
+      FEED_CRAWLER_CONTACT_URL: ${FEED_CRAWLER_CONTACT_URL:?set to a page site owners can reach you through}
+      FEED_S3_ENDPOINT: ${FEED_S3_ENDPOINT:?set to the https URL of the object storage}
+      FEED_S3_REGION: ${FEED_S3_REGION:?set to its region}
+      FEED_S3_BUCKET: ${FEED_S3_BUCKET:?set to the bucket}
+      FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:?set to the access key id}
+      FEED_S3_SSE: ${FEED_S3_SSE:-AES256}
   admin:
     build: !reset null
     image: ${FEED_ADMIN_IMAGE:?set to name@sha256:digest}

@@ -7,7 +7,8 @@ cd "$(dirname "$0")/.."
 export FEED_DOMAIN=localhost FEED_HTTPS_PORT=${FEED_SMOKE_PORT:-58443}
 base="https://localhost:$FEED_HTTPS_PORT"
 export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
-files=(-f compose.yaml -f compose.override.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
+export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
+files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
 
 compose() { docker compose --project-name feed-smoke "${files[@]}" "$@"; }
@@ -35,7 +36,7 @@ wait_for_status() {
 # Prints the name of the first secret that occurs in a file.
 find_secret() {
     local name
-    for name in secrets/db_* secrets/kek; do
+    for name in secrets/db_* secrets/kek secrets/s3_secret_access_key; do
         if grep --quiet --fixed-strings -- "$(cut -d: -f2 "$name")" "$1"; then
             echo "$name"
             return 0
@@ -43,12 +44,14 @@ find_secret() {
     done
     return 1
 }
-# api <method> <path> [json]: calls the auth API like a browser would.
+# api <method> <path> [json]: calls the API like a browser would.
 api() {
+    local path=$2
+    [[ $path == /api/* ]] || path="/api/auth$path"
     curl --noproxy '*' --silent --show-error --fail-with-body --max-time 20 --cacert "$work/ca.crt" \
         --cookie "$work/cookies" --cookie-jar "$work/cookies" --request "$1" \
         --header "x-csrf-token: ${csrf:-}" --header 'content-type: application/json' \
-        ${3:+--data "$3"} "$base/api/auth$2"
+        ${3:+--data "$3"} "$base$path"
 }
 # mailed_token <subject>: waits for a mail and prints the token in its link.
 mailed_token() {
@@ -68,7 +71,7 @@ mailed_token() {
 scripts/dev-secrets.sh
 down
 compose --profile admin build
-compose up --detach --wait web worker caddy mail
+compose up --detach --wait web worker caddy mail objects feeds
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -119,6 +122,38 @@ api POST /verify-email "{\"token\": \"$token\"}"
 login "$password" >/dev/null
 [[ $(api GET /me | jq --raw-output .email) == "$email" ]] || fail "login did not work"
 pass "signup, emailed link and login work"
+
+# wait_for <what> <path> <jq filter>: until the filter yields true.
+wait_for() {
+    for _ in {1..30}; do
+        [[ $(api GET "$2" | jq "$3") == true ]] && return
+        sleep 1
+    done
+    fail "$1: $(api GET "$2")"
+}
+api POST /api/feeds '{"url": "http://feeds.example.com/feed.xml"}' >/dev/null
+api POST /api/feeds '{"url": "http://inside.example.com/feed.xml"}' >/dev/null
+wait_for "the item did not arrive" /api/items \
+    'length == 1 and .[0].title == "Smoke advisory" and .[0].body == "Found by the smoke test"'
+[[ $(compose exec -T objects sh -c 'find /data/feed/raw /data/feed/warc -type f | wc -l') == 2 ]] ||
+    fail "the originals are not in object storage"
+compose logs feeds | grep --quiet --fixed-strings '(+https://example.com/crawler)' || fail "no contact URL was sent"
+pass "a feed is fetched, stored and delivered"
+
+wait_for "a private address was not refused" /api/feeds \
+    'any(.[]; .url == "http://inside.example.com/feed.xml" and .last_error == "unreachable")'
+if compose logs feeds | grep --quiet --fixed-strings inside.example.com; then fail "a private address was contacted"; fi
+compose logs worker | grep --quiet 'private or reserved address' || fail "the feed failed for another reason"
+pass "a name with a private address is never contacted"
+
+hook=$(api POST /api/webhooks '{"name": "Smoke hook"}')
+document='{"version": "https://jsonfeed.org/version/1.1", "title": "x", "items": [{"id": "1", "title": "Pushed item", "content_text": "x"}]}'
+signature=$(openssl dgst -sha256 -hmac "$(jq --raw-output .secret <<<"$hook")" <<<"$document" | cut -d' ' -f2)
+curl --noproxy '*' --silent --fail --max-time 20 --cacert "$work/ca.crt" --data-binary @- \
+    --header "x-hub-signature-256: sha256=$signature" "$base$(jq --raw-output .path <<<"$hook")" <<<"$document" ||
+    fail "a signed document was refused"
+wait_for "the pushed item did not arrive" /api/items 'any(.[]; .title == "Pushed item")'
+pass "a signed webhook document is delivered"
 
 # Rotate the master key: add a new one, re-wrap, then drop the old one.
 mkdir -m 0700 "$work/secrets"

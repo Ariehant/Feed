@@ -2,18 +2,20 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M1** (accounts, tenancy, encryption). People can sign up, sign in and
-use a second factor through the JSON API. Feeds and the UI come later, so the
-pages that emailed links point to do not exist yet.
+Status: **M2** (accounts, tenancy, encryption, fetch pool). People can sign up,
+subscribe to feeds and read what arrives, through the JSON API. Classification
+and the UI come later, so the pages that emailed links point to do not exist yet.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `crates/web` | HTTP application |
-| `crates/worker` | Sends queued mail, deletes expired rows |
+| `crates/worker` | Polls feeds, delivers items, sends queued mail, deletes expired rows |
 | `crates/admin` | Operator commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
+| `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
+| `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
 | `crates/mail` | Encrypted mail queue and SMTP |
 | `crates/crypto` | Envelope encryption, random tokens |
 | `crates/migrate` | Applies migrations and exits; the only binary with DDL rights |
@@ -21,7 +23,7 @@ pages that emailed links point to do not exist yet.
 | `crates/common` | Configuration, logging, health checks, shutdown |
 | `crates/testing` | Support for integration tests |
 | `crates/ffi` | libsodium binding; the only crate where `unsafe` and C are allowed |
-| `deploy/` | Postgres (with pgmq), pgBouncer and Caddy |
+| `deploy/` | Postgres (with pgmq), pgBouncer, Caddy and a local object store |
 
 ## Run it
 
@@ -39,18 +41,22 @@ Caddy issues a local certificate for `localhost`, hence `--insecure`. There is n
 HTTP listener. If 443 is taken, set `FEED_HTTPS_PORT` and `FEED_PUBLIC_URL`.
 `.env.example` lists every setting.
 
+No feed is fetched until you set `FEED_CRAWLER_CONTACT_URL` to a page of yours:
+it is sent to every site, so that its owner can reach you.
+
 ## Check it
 
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges and the auth API, on real Postgres and pgBouncer |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API and the fetch pool, on real Postgres and pgBouncer |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, SSRF guard, webhooks, key rotation, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
+| `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
 | `cargo deny check`, `cargo audit --deny warnings` | Advisories, licenses, sources |
 
-CI runs all of these on every push, and daily to catch new advisories.
+CI runs all of these except the timing on every push, and daily to catch new advisories.
 
 ## Auth API
 
@@ -88,10 +94,64 @@ Never put these in `.env`; each goes in its own file under `secrets/`.
 
 `dev-secrets.sh` creates these files read-only: `chmod u+w` them first.
 
+## Feeds
+
+Same rules as the auth API: session cookie, CSRF token, JSON.
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/feeds` | subscriptions with their health |
+| `POST /api/feeds` | `url` |
+| `PATCH /api/feeds/{id}` | `enabled`, `poll_minutes` (15 to 1440), either or both |
+| `DELETE /api/feeds/{id}` | |
+| `GET /api/items` | the newest 50 |
+| `POST /api/webhooks` | `name`; returns a path and a key, shown only once |
+
+A `url` can be an RSS, Atom or JSON feed, `rsshub://<route>` if an instance is
+configured, CISA's KEV catalog
+(`https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json`)
+or `https://api.github.com/advisories`.
+
+A webhook sender posts an RSS, Atom or JSON Feed document to the path it was
+given, with `x-hub-signature-256: sha256=<hex HMAC-SHA256 of the body>`, the same
+header GitHub uses.
+
+### How the pool works
+
+- Each feed is fetched once for all its subscribers, every 30 minutes unless one
+  of them wants it more often. `app.claim_feeds` hands out feeds that are due, at
+  most two per host at a time across all workers.
+- A failing feed is retried after one interval, then ever more rarely, up to a
+  day. It is `degraded` after one failure and `down` after six intervals without
+  a success.
+- An entry counts as new by its id within the feed. Later edits to it are not
+  picked up. Of a feed's first document only the newest 50 entries are kept.
+- Items are shared between feeds only if nothing about them differs. Matching by
+  link would let anyone plant content under somebody else's link.
+- If a tenant already has a copy from another of its feeds (same link, or nearly
+  the same text with the same numbers), `duplicate_of` says so. Nothing is dropped.
+- At most 1000 new entries are taken per poll. If there are more, the next poll
+  follows a minute later.
+- A poll is saved in one transaction, after its originals are uploaded. If
+  anything of ours fails, the feed is not blamed and is polled again.
+- Object storage holds each entry's original content (`raw/`, named by its BLAKE3
+  hash) and the response it came in (`warc/`). Objects are never changed.
+- `items.body_clean` and titles are plain text and may contain `<`: escape them.
+
+### What may be fetched
+
+Only `http` and `https` on ports 80 and 443, at public addresses. The check runs
+inside name resolution, so the address that was checked is the one connected to,
+and it is repeated for each of at most 5 redirects. Bodies are limited to 8 MiB,
+both compressed and decompressed. A document may have 5000 entries and 100,000
+elements; `crates/ingest/src/limits.rs` counts them before it is parsed. Fetch
+user-supplied URLs only through `feed-fetch`.
+
 ## Encryption
 
-Each tenant has a random data key (DEK). It seals TOTP secrets and queued mail
-with XChaCha20-Poly1305, bound to the tenant and purpose. The database holds the
+Each tenant has a random data key (DEK). It seals TOTP secrets, webhook
+keys, queued mail and queued webhook documents with XChaCha20-Poly1305, bound to
+the tenant and purpose. The database holds the
 DEK only wrapped by the master key (KEK), which comes from `secrets/kek`.
 
 `secrets/kek` holds one `id:base64` key per line; the first is active. To rotate:
@@ -120,6 +180,13 @@ export FEED_SECRETS_DIR=/run/feed-secrets
 
 Do not commit the sealed file, and do not keep the identity next to it.
 
+### Object storage
+
+Locally it is a container with a volume. In production set the `FEED_S3_*`
+values from `.env.example` and put the secret key in
+`secrets/s3_secret_access_key`. The bucket must be private; the worker only needs
+to read and write objects in it.
+
 ## Tenant data
 
 - Reach tenant tables only through `TenantTx`, which sets the tenant for one
@@ -127,6 +194,8 @@ Do not commit the sealed file, and do not keep the identity next to it.
 - A new table needs a `tenant_id`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, the
   tenant policy, explicit grants, and a row in `seed()` in
   `crates/db/tests/rls.rs`. The tests fail until it has them.
+- `feeds`, `items` and `feed_items` are shared and have no `tenant_id`. The web
+  role sees a feed only through a subscription, and an item only if delivered.
 - Row level security also applies to `feed_migrator`: a migration that rewrites
   tenant rows silently matches none, unless it adds a policy for itself first.
 

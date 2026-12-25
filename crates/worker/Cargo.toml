@@ -11,11 +11,14 @@ axum.workspace = true
 feed-common.workspace = true
 feed-crypto.workspace = true
 feed-db.workspace = true
+feed-fetch.workspace = true
+feed-ingest.workspace = true
 feed-mail.workspace = true
 secrecy.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

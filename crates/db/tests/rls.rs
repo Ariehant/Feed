@@ -13,6 +13,9 @@ use uuid::Uuid;
 const NOT_TENANT_DATA: [&str; 1] = [
     "app.throttle", // consulted before the tenant is known; holds only hashes
 ];
+/// The shared pool holds public data once for all tenants. Those who may see it
+/// is the subject of `the_pool_is_visible_only_through_own_rows`.
+const POOL: [&str; 3] = ["app.feed_items", "app.feeds", "app.items"];
 const ROLES: [&str; 2] = ["feed_web", "feed_worker"];
 const INSUFFICIENT_PRIVILEGE: &str = "42501";
 
@@ -37,7 +40,7 @@ async fn tenant_tables(db: &mut PgConnection) -> Vec<Table> {
     assert!(names.len() > NOT_TENANT_DATA.len());
     names
         .into_iter()
-        .filter(|name| !NOT_TENANT_DATA.contains(&name.as_str()))
+        .filter(|name| !NOT_TENANT_DATA.contains(&name.as_str()) && !POOL.contains(&name.as_str()))
         .map(|name| Table {
             key: if name == "app.tenants" {
                 "id"
@@ -66,6 +69,15 @@ async fn seed(db: &mut PgConnection) -> Uuid {
          VALUES ('github', $2::uuid::text, $1, $2)",
         "INSERT INTO keystore.tenant_keys (tenant_id, version, kek_id, wrapped_dek)
          VALUES ($1, 1, 'none', uuid_send($2))",
+        "INSERT INTO app.feeds (id, url, adapter, host)
+         SELECT $2, 'https://example.com/' || $2::uuid, 'rss', 'x' WHERE $1::uuid IS NOT NULL",
+        "INSERT INTO app.items (id, content_hash, title, body_clean)
+         SELECT $2, uuid_send($2), 't', 'b' WHERE $1::uuid IS NOT NULL",
+        "INSERT INTO app.feed_items (feed_id, entry_key, item_id)
+         SELECT $2, uuid_send($2), $2 WHERE $1::uuid IS NOT NULL",
+        "INSERT INTO app.subscriptions (tenant_id, feed_id) VALUES ($1, $2)",
+        "INSERT INTO app.tenant_items (tenant_id, item_id, feed_id) VALUES ($1, $2, $2)",
+        "INSERT INTO app.webhooks (feed_id, tenant_id, secret) VALUES ($2, $1, '')",
     ] {
         sqlx::query(sql)
             .bind(tenant)
@@ -210,6 +222,70 @@ async fn tenant_a_sees_and_changes_nothing_of_tenant_b() {
             }
         }
         assert!(readable > 0, "{role} reads nothing, so this proves nothing");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_pool_is_visible_only_through_own_rows() {
+    let mut db = connect("postgres").await;
+    let (a, _) = (seed(&mut db).await, seed(&mut db).await);
+    for table in POOL {
+        let protected: bool = sqlx::query_scalar(
+            "SELECT relrowsecurity AND relforcerowsecurity FROM pg_class
+             WHERE oid = $1::regclass",
+        )
+        .bind(table)
+        .fetch_one(&mut db)
+        .await
+        .unwrap();
+        assert!(protected, "{table} must ENABLE and FORCE RLS");
+    }
+
+    let web = pool("feed_web").await;
+    let count = |table| format!("SELECT count(id) FROM {table} WHERE $1::uuid IS NOT NULL");
+    for table in ["app.feeds", "app.items"] {
+        let mut tx = TenantTx::begin(&web, a).await.unwrap();
+        assert_eq!(attempt(&mut tx, count(table), a).await, Some(1), "{table}");
+        drop(tx);
+        let mut unscoped = web.begin().await.unwrap();
+        let seen = attempt(&mut unscoped, count(table), a).await;
+        assert_eq!(seen, Some(0), "{table} without a tenant");
+        drop(unscoped);
+
+        // Unsubscribed or never delivered: the row is still there, but gone
+        // for this tenant.
+        let link = if table == "app.feeds" {
+            "subscriptions"
+        } else {
+            "tenant_items"
+        };
+        let unlink = format!("DELETE FROM app.{link} WHERE tenant_id = $1");
+        sqlx::query(AssertSqlSafe(unlink))
+            .bind(a)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let mut tx = TenantTx::begin(&web, a).await.unwrap();
+        assert_eq!(attempt(&mut tx, count(table), a).await, Some(0), "{table}");
+    }
+    for statement in [
+        "SELECT count(*) FROM app.feed_items WHERE $1::uuid IS NOT NULL",
+        "WITH w AS (INSERT INTO app.feeds (id, url, adapter, host) VALUES ($1, 'x', 'rss', 'x')
+                    RETURNING 1) SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.items SET title = 'x' WHERE id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (INSERT INTO app.tenant_items (tenant_id, item_id, feed_id)
+                    VALUES ($1, $1, $1) RETURNING 1) SELECT count(*) FROM w",
+        "SELECT count(app.deliver($1, '{}', $1, 1))",
+        "SELECT count(app.deliver_to(ARRAY[$1], $1, '{}'))",
+    ] {
+        let mut tx = TenantTx::begin(&web, a).await.unwrap();
+        assert_eq!(
+            attempt(&mut tx, statement.to_owned(), a).await,
+            None,
+            "{statement}"
+        );
     }
 }
 

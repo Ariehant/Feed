@@ -10,7 +10,7 @@ updates:
     directory: /
     schedule: { interval: weekly }
   - package-ecosystem: docker
-    directories: [/, /deploy/postgres, /deploy/caddy]
+    directories: [/, /deploy/postgres, /deploy/caddy, /deploy/objects]
     schedule: { interval: weekly }
     ignore:
       # A Postgres major upgrade needs a data migration, not a version bump.

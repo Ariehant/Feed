@@ -160,6 +160,10 @@ pub enum Purpose {
     Totp(Uuid),
     /// A queued outgoing message.
     Email,
+    /// The key a webhook sender signs with.
+    WebhookSecret(Uuid),
+    /// A pushed document waiting to be processed.
+    WebhookBody,
 }
 
 impl fmt::Display for Purpose {
@@ -167,6 +171,8 @@ impl fmt::Display for Purpose {
         match self {
             Self::Totp(user) => write!(f, "totp:{user}"),
             Self::Email => f.write_str("email"),
+            Self::WebhookSecret(feed) => write!(f, "webhook-secret:{feed}"),
+            Self::WebhookBody => f.write_str("webhook-body"),
         }
     }
 }

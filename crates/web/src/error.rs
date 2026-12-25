@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use feed_auth::AuthError;
+use feed_ingest::{IngestError, subscriptions::SubscriptionError};
 
 /// Serialised as `{"error": "<code>"}`. Codes are part of the API.
 pub enum ApiError {
@@ -13,12 +14,33 @@ pub enum ApiError {
     /// A superadmin must set up a second factor before anything else.
     TotpRequired,
     NotFound,
+    /// A webhook delivery that is not from the expected sender.
+    Signature,
+    Subscription(SubscriptionError),
+    Ingest(IngestError),
 }
 
 impl From<AuthError> for ApiError {
     fn from(error: AuthError) -> Self {
         Self::Auth(error)
     }
+}
+
+impl From<SubscriptionError> for ApiError {
+    fn from(error: SubscriptionError) -> Self {
+        Self::Subscription(error)
+    }
+}
+
+impl From<IngestError> for ApiError {
+    fn from(error: IngestError) -> Self {
+        Self::Ingest(error)
+    }
+}
+
+fn internal(cause: &dyn std::fmt::Display) -> (StatusCode, &'static str) {
+    tracing::error!(%cause, "request failed");
+    (StatusCode::INTERNAL_SERVER_ERROR, "internal")
 }
 
 impl IntoResponse for ApiError {
@@ -40,11 +62,20 @@ impl IntoResponse for ApiError {
                     tracing::warn!(reason, "oauth provider error");
                     (StatusCode::BAD_GATEWAY, "provider")
                 }
-                AuthError::Internal(cause) => {
-                    tracing::error!(%cause, "request failed");
-                    (StatusCode::INTERNAL_SERVER_ERROR, "internal")
-                }
+                AuthError::Internal(cause) => internal(cause),
             },
+            Self::Signature => (StatusCode::UNAUTHORIZED, "invalid_signature"),
+            Self::Subscription(error) => match error {
+                SubscriptionError::Url(_) => (StatusCode::UNPROCESSABLE_ENTITY, "url_not_allowed"),
+                SubscriptionError::Interval => (StatusCode::UNPROCESSABLE_ENTITY, "poll_interval"),
+                SubscriptionError::Name => (StatusCode::UNPROCESSABLE_ENTITY, "name"),
+                SubscriptionError::Exists => (StatusCode::CONFLICT, "already_subscribed"),
+                SubscriptionError::TooMany => (StatusCode::CONFLICT, "too_many_feeds"),
+                SubscriptionError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                SubscriptionError::Key(cause) => internal(cause),
+                SubscriptionError::Database(cause) => internal(cause),
+            },
+            Self::Ingest(cause) => internal(cause),
         };
         let mut response = (status, Json(serde_json::json!({ "error": code }))).into_response();
         if let Self::Auth(AuthError::Throttled(seconds)) = self {

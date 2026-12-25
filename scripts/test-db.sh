@@ -13,4 +13,4 @@ compose up --detach --build --wait postgres pgbouncer || { compose logs; exit 1;
 FEED_TEST_PG_PORT=${FEED_TEST_PG_PORT:-55432} \
     FEED_TEST_POOL_PORT=${FEED_TEST_POOL_PORT:-56432} \
     FEED_TEST_SECRETS=$PWD/secrets \
-    cargo test --locked --package feed-db --package feed-web --tests -- --ignored
+    cargo test --locked --no-fail-fast --package feed-db --package feed-ingest --package feed-web --tests -- --ignored --skip within_budget

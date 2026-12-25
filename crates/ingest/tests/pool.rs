@@ -1,0 +1,729 @@
+//! Drives the fetch pool against real Postgres and pgBouncer. Feeds are played
+//! by a local server and the object store by memory. Run with
+//! `scripts/test-db.sh`.
+#![allow(clippy::unwrap_used, reason = "integration test")]
+
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use feed_db::{TenantTx, keystore};
+use feed_fetch::Fetcher;
+use feed_ingest::{
+    Ingest, Queue, Store,
+    subscriptions::{self, InboxItem, Subscription},
+    webhook,
+};
+use feed_testing::{connect, key_ring, pool};
+use sqlx::{AssertSqlSafe, PgPool};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{Mutex as AsyncMutex, MutexGuard, watch},
+};
+use uuid::Uuid;
+
+/// Claiming works on the whole pool, so these tests take turns.
+static TURN: AsyncMutex<()> = AsyncMutex::const_new(());
+
+type Pages = Arc<Mutex<HashMap<String, String>>>;
+
+struct World {
+    web: PgPool,
+    pages: Pages,
+    requests: Arc<Mutex<Vec<String>>>,
+    port: u16,
+    store: Store,
+    ingest: Arc<Ingest>,
+    _turn: MutexGuard<'static, ()>,
+}
+
+/// Serves `pages` by `host/path`; a missing page is a 503. Page bodies double
+/// as their own `ETag`.
+async fn serve(listener: TcpListener, pages: Pages, requests: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (pages, requests) = (pages.clone(), requests.clone());
+        tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                    return;
+                }
+            }
+            let request = String::from_utf8(request).unwrap();
+            let line = |name: &str| {
+                let found = request.lines().find_map(|line| line.strip_prefix(name));
+                found.map(ToOwned::to_owned)
+            };
+            let path = request.split(' ').nth(1).unwrap();
+            let page = format!("{}{path}", line("host: ").unwrap());
+            requests.lock().unwrap().push(page.clone());
+            let body = pages.lock().unwrap().get(&page).cloned();
+            let reply = match body {
+                None => "HTTP/1.1 503 Down\r\ncontent-length: 0\r\n\r\n".to_owned(),
+                Some(body) => {
+                    let etag = format!("\"{}\"", body.len());
+                    if line("if-none-match: ").as_ref() == Some(&etag) {
+                        "HTTP/1.1 304 Not Modified\r\n\r\n".to_owned()
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/rss+xml\r\n\
+                             etag: {etag}\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                }
+            };
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        });
+    }
+}
+
+/// An RSS document with one item per `(guid, link, body)`.
+fn rss(items: &[(&str, &str, &str)]) -> String {
+    let mut xml = "<rss version='2.0'><channel><title>A &amp; B</title>".to_owned();
+    for (guid, link, body) in items {
+        write!(
+            xml,
+            "<item><guid>{guid}</guid><link>{link}</link><title>Title of {link}</title>\
+             <pubDate>Fri, 25 Dec 2026 11:04:05 GMT</pubDate>\
+             <description><![CDATA[{body}]]></description></item>"
+        )
+        .unwrap();
+    }
+    xml + "</channel></rss>"
+}
+
+fn many(count: usize) -> String {
+    let links: Vec<String> = (0..count)
+        .map(|n| format!("https://many.test/{n}"))
+        .collect();
+    let items: Vec<_> = links
+        .iter()
+        .map(|link| (link.as_str(), link.as_str(), "x"))
+        .collect();
+    rss(&items)
+}
+
+impl World {
+    async fn new() -> Self {
+        let turn = TURN.lock().await;
+        let mut db = connect("postgres").await;
+        for sql in [
+            "DELETE FROM app.feeds",
+            "DELETE FROM app.items",
+            "DELETE FROM pgmq.q_fanout",
+            "DELETE FROM pgmq.q_webhook",
+        ] {
+            sqlx::query(sql).execute(&mut db).await.unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (pages, requests) = (Pages::default(), Arc::default());
+        tokio::spawn(serve(listener, pages.clone(), Arc::clone(&requests)));
+        let store = Store::in_memory();
+        Self {
+            web: pool("feed_web").await,
+            pages,
+            requests,
+            port,
+            ingest: Arc::new(worker(port, &store).await),
+            store,
+            _turn: turn,
+        }
+    }
+
+    fn publish(&self, page: &str, body: String) {
+        self.pages.lock().unwrap().insert(page.to_owned(), body);
+    }
+
+    fn unpublish(&self, page: &str) {
+        self.pages.lock().unwrap().remove(page);
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.lock().unwrap().len()
+    }
+
+    async fn tenant(&self) -> Tenant {
+        let id = Uuid::new_v4();
+        let mut tx = TenantTx::begin(&self.web, id).await.unwrap();
+        sqlx::query("INSERT INTO app.tenants (id, slug, name) VALUES ($1, 't-' || $1::uuid, 'x')")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        keystore::create(&mut tx, &key_ring()).await.unwrap();
+        tx.commit().await.unwrap();
+        Tenant {
+            id,
+            web: self.web.clone(),
+        }
+    }
+
+    /// Makes every feed due and polls until none is.
+    async fn poll_all(&self) {
+        execute("UPDATE app.feeds SET next_fetch_at = now()").await;
+        self.poll_due().await;
+    }
+
+    async fn poll_due(&self) {
+        loop {
+            let claims = self.ingest.claim(16).await.unwrap();
+            if claims.is_empty() {
+                break;
+            }
+            for claim in claims {
+                self.ingest.poll(claim).await;
+            }
+        }
+    }
+}
+
+async fn worker(port: u16, store: &Store) -> Ingest {
+    let fetcher = Fetcher::for_tests(move |name| {
+        let known = name
+            .strip_suffix(".test")
+            .is_some_and(|name| name != "unknown");
+        known.then(|| ([127, 0, 0, 1], port).into())
+    });
+    let pool = pool("feed_worker").await;
+    Ingest::new(pool, key_ring(), fetcher, store.clone(), None).with_fanout_page(2)
+}
+
+async fn execute(sql: &'static str) {
+    sqlx::query(sql)
+        .execute(&mut connect("postgres").await)
+        .await
+        .unwrap();
+}
+
+async fn count(sql: &str) -> i64 {
+    sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {sql}")))
+        .fetch_one(&mut connect("postgres").await)
+        .await
+        .unwrap()
+}
+
+struct Tenant {
+    id: Uuid,
+    web: PgPool,
+}
+
+impl Tenant {
+    async fn begin(&self) -> TenantTx {
+        TenantTx::begin(&self.web, self.id).await.unwrap()
+    }
+
+    async fn subscribe(&self, url: &str) -> Uuid {
+        let mut tx = self.begin().await;
+        let feed = subscriptions::add(&mut tx, url).await.unwrap();
+        tx.commit().await.unwrap();
+        feed
+    }
+
+    async fn inbox(&self) -> Vec<InboxItem> {
+        subscriptions::inbox(&mut self.begin().await).await.unwrap()
+    }
+
+    async fn delivered(&self) -> i64 {
+        count(&format!("app.tenant_items WHERE tenant_id = '{}'", self.id)).await
+    }
+
+    async fn feed(&self) -> Subscription {
+        let mut feeds = subscriptions::list(&mut self.begin().await).await.unwrap();
+        assert_eq!(feeds.len(), 1);
+        feeds.remove(0)
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_feed_is_fetched_once_for_all_its_subscribers() {
+    let world = World::new().await;
+    let raw = "<p>Hello <b>there</b></p><script>evil()</script>";
+    world.publish("blog.test/feed", rss(&[("1", "/post", raw)]));
+    let (a, b, stranger) = (
+        world.tenant().await,
+        world.tenant().await,
+        world.tenant().await,
+    );
+    let feed = a.subscribe("http://blog.test/feed").await;
+    assert_eq!(b.subscribe("HTTP://BLOG.test:80/feed#top").await, feed);
+    assert_eq!(a.feed().await.health, "pending");
+    world.poll_due().await;
+
+    assert_eq!(world.requests(), 1);
+    for tenant in [&a, &b] {
+        let inbox = tenant.inbox().await;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].url.as_deref(), Some("http://blog.test/post"));
+        assert_eq!(inbox[0].title, "Title of /post");
+        assert_eq!(inbox[0].body, "Hello there");
+        assert_eq!(inbox[0].feed_id, feed);
+        let shown = tenant.feed().await;
+        assert_eq!(shown.health, "healthy");
+        assert_eq!(shown.title.as_deref(), Some("A & B"));
+    }
+    assert!(stranger.inbox().await.is_empty());
+
+    // The original is kept byte for byte, and so is the whole response.
+    let (raw_key, warc_key): (String, String) = sqlx::query_as(
+        "SELECT i.body_raw_key, f.warc_key FROM app.items i JOIN app.feed_items f ON item_id = i.id",
+    )
+    .fetch_one(&mut connect("postgres").await)
+    .await
+    .unwrap();
+    assert_eq!(world.store.get(&raw_key).await.unwrap(), raw);
+    assert!(raw_key.ends_with(blake3::hash(raw.as_bytes()).to_hex().as_str()));
+    let warc = world.store.get(&warc_key).await.unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&warc[..]), &mut text).unwrap();
+    assert!(
+        text.starts_with("WARC/1.1\r\nWARC-Type: response\r\n"),
+        "{text}"
+    );
+    assert!(text.contains("\r\nWARC-Target-URI: http://blog.test/feed\r\n"));
+    assert!(text.contains(&rss(&[("1", "/post", raw)])));
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn only_new_entries_are_delivered() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a")]));
+    let tenant = world.tenant().await;
+    tenant.subscribe("http://blog.test/feed").await;
+    world.poll_due().await;
+    let stored = "app.feeds WHERE etag IS NOT NULL AND body_hash IS NOT NULL";
+    assert_eq!(count(stored).await, 1);
+    world.poll_all().await;
+    assert_eq!((world.requests(), tenant.delivered().await), (2, 1));
+
+    world.publish("blog.test/feed", rss(&[("2", "/2", "b"), ("1", "/1", "a")]));
+    world.poll_all().await;
+    assert_eq!(tenant.delivered().await, 2);
+    // Not due again until the interval has passed.
+    world.poll_due().await;
+    assert_eq!(world.requests(), 3);
+    let in_time = "app.feeds WHERE next_fetch_at BETWEEN now() + interval '26 minutes'
+                   AND now() + interval '34 minutes'";
+    assert_eq!(count(in_time).await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_late_subscriber_gets_recent_items_at_once() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a"), ("2", "/2", "b")]));
+    world
+        .tenant()
+        .await
+        .subscribe("http://blog.test/feed")
+        .await;
+    world.poll_due().await;
+    let late = world.tenant().await;
+    late.subscribe("http://blog.test/feed").await;
+    assert_eq!((world.requests(), late.inbox().await.len()), (1, 2));
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn many_can_subscribe_to_one_feed_at_the_same_moment() {
+    let world = World::new().await;
+    for round in 0..10 {
+        let url = format!("http://blog.test/{round}");
+        world.publish(&url[7..], rss(&[("1", &url, "a")]));
+        let mut tenants = Vec::new();
+        for _ in 0..4 {
+            tenants.push(world.tenant().await);
+        }
+        world.tenant().await.subscribe(&url).await;
+        let [a, b, c, d] = &tenants[..] else {
+            unreachable!()
+        };
+        // While the feed is being polled, too.
+        let poll = world.poll_due();
+        tokio::join!(
+            a.subscribe(&url),
+            b.subscribe(&url),
+            c.subscribe(&url),
+            d.subscribe(&url),
+            poll
+        );
+        while world.ingest.run_fanout_once().await.unwrap() {}
+        for tenant in &tenants {
+            assert_eq!(tenant.delivered().await, 1, "round {round}");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn health_follows_failures_and_recovery() {
+    let world = World::new().await;
+    let tenant = world.tenant().await;
+    let id = tenant.subscribe("http://blog.test/feed").await;
+    world.poll_due().await;
+    let feed = tenant.feed().await;
+    assert_eq!(feed.health, "degraded");
+    assert_eq!(feed.last_error.as_deref(), Some("http_503"));
+
+    execute("UPDATE app.feeds SET created_at = now() - interval '179 minutes'").await;
+    assert_eq!(tenant.feed().await.health, "degraded");
+    execute("UPDATE app.feeds SET created_at = now() - interval '181 minutes'").await;
+    assert_eq!(tenant.feed().await.health, "down");
+    // Six intervals are longer for a feed that is polled less often.
+    let mut tx = tenant.begin().await;
+    subscriptions::update(&mut tx, id, None, Some(60))
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(tenant.feed().await.health, "degraded");
+
+    world.poll_all().await;
+    let backed_off =
+        "app.feeds WHERE fail_count = 2 AND next_fetch_at > now() + interval '100 minutes'";
+    assert_eq!(count(backed_off).await, 1);
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a")]));
+    world.poll_all().await;
+    let feed = tenant.feed().await;
+    assert_eq!((feed.health.as_str(), feed.last_error), ("healthy", None));
+    assert_eq!(tenant.delivered().await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn at_most_two_polls_per_host_across_workers() {
+    let world = World::new().await;
+    let tenant = world.tenant().await;
+    for n in 0..5 {
+        tenant.subscribe(&format!("http://busy.test/{n}")).await;
+    }
+    tenant.subscribe("http://calm.test/").await;
+    let other = worker(world.port, &world.store).await;
+    let (first, second) = tokio::join!(world.ingest.claim(16), other.claim(16));
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_eq!(first.len() + second.len(), 3);
+    assert_eq!(
+        count("app.feeds WHERE host = 'busy.test' AND lease IS NOT NULL").await,
+        2
+    );
+    // Each finished poll makes room for one more.
+    let (ingest, claim) = if first.is_empty() {
+        (&other, second)
+    } else {
+        (&*world.ingest, first)
+    };
+    for claim in claim {
+        ingest.poll(claim).await;
+    }
+    assert_eq!(ingest.claim(16).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn feeds_nobody_wants_are_not_polled() {
+    let world = World::new().await;
+    let tenant = world.tenant().await;
+    let paused = tenant.subscribe("http://paused.test/").await;
+    let removed = tenant.subscribe("http://removed.test/").await;
+    let mut tx = tenant.begin().await;
+    subscriptions::update(&mut tx, paused, Some(false), None)
+        .await
+        .unwrap();
+    subscriptions::remove(&mut tx, removed).await.unwrap();
+    tx.commit().await.unwrap();
+    world.poll_all().await;
+    assert_eq!(world.requests(), 0);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_poll_that_lost_its_lease_saves_nothing() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a")]));
+    let tenant = world.tenant().await;
+    tenant.subscribe("http://blog.test/feed").await;
+    let slow = world.ingest.claim(16).await.unwrap().remove(0);
+    execute("UPDATE app.feeds SET leased_until = now() - interval '1 second'").await;
+    let other = worker(world.port, &world.store).await;
+    let fast = other.claim(16).await.unwrap().remove(0);
+    world.ingest.poll(slow).await;
+    assert_eq!(tenant.delivered().await, 0);
+    assert_eq!(count("app.feed_items").await + count("app.items").await, 0);
+    other.poll(fast).await;
+    assert_eq!(tenant.delivered().await, 1);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn nobody_can_plant_content_under_anothers_link() {
+    let world = World::new().await;
+    let link = "https://vendor.test/advisory";
+    let mut forged = rss(&[("x", link, "Nothing to see here")]);
+    forged = forged.replace("Title of", "Harmless:");
+    world.publish("attacker.test/", forged);
+    world.publish(
+        "vendor.test/",
+        rss(&[("1", link, "Critical flaw, patch now")]),
+    );
+    world.publish(
+        "mirror.test/",
+        rss(&[("9", link, "Critical flaw, patch now")]),
+    );
+    let (attacker, victim) = (world.tenant().await, world.tenant().await);
+    attacker.subscribe("http://attacker.test/").await;
+    world.poll_due().await;
+    victim.subscribe("http://vendor.test/").await;
+    world.poll_due().await;
+    let inbox = victim.inbox().await;
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].body, "Critical flaw, patch now");
+    assert_eq!(inbox[0].duplicate_of, None);
+
+    // An exact copy, on the other hand, is stored only once.
+    let reader = world.tenant().await;
+    reader.subscribe("http://mirror.test/").await;
+    world.poll_due().await;
+    assert_eq!(reader.inbox().await[0].id, inbox[0].id);
+    assert_eq!(count("app.items").await, 2);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn copies_from_a_tenants_other_feeds_are_marked() {
+    let world = World::new().await;
+    let article = "A flaw was found in the way the kernel handles page table entries \
+        when a process unmaps a region while another thread is faulting it in. A local user with \
+        no special privileges could use this flaw to read memory of other processes, or possibly \
+        to raise their privileges on the system. The issue is tracked as CVE-2026-1234 and is \
+        fixed in version 6.18. Users should update as soon as packages are available for them.";
+    let sibling = article.replace("1234", "1243");
+    world.publish("one.test/", rss(&[("1", "https://one.test/a", article)]));
+    world.publish(
+        "two.test/",
+        rss(&[
+            (
+                "same-link",
+                "https://one.test/a?utm_source=two",
+                "A short pointer",
+            ),
+            (
+                "same-text",
+                "https://two.test/copy",
+                &format!("<p>{article}</p>"),
+            ),
+            ("other-cve", "https://two.test/other", &sibling),
+            (
+                "in-one-feed",
+                "https://two.test/copy#2",
+                &format!("<i>{article}</i>"),
+            ),
+        ]),
+    );
+    let (both, only_two) = (world.tenant().await, world.tenant().await);
+    both.subscribe("http://one.test/").await;
+    world.poll_due().await;
+    let original = both.inbox().await[0].id;
+    both.subscribe("http://two.test/").await;
+    only_two.subscribe("http://two.test/").await;
+    world.poll_due().await;
+
+    let marked: HashMap<String, Option<Uuid>> = both
+        .inbox()
+        .await
+        .into_iter()
+        .map(|item| (item.url.unwrap(), item.duplicate_of))
+        .collect();
+    assert_eq!(marked["https://one.test/a"], None);
+    assert_eq!(marked["https://one.test/a?utm_source=two"], Some(original));
+    assert_eq!(marked["https://two.test/copy"], Some(original));
+    assert_eq!(marked["https://two.test/copy#2"], Some(original));
+    assert_eq!(marked["https://two.test/other"], None);
+    // A copy of a copy that does not resemble the original is not marked: marks
+    // lead to an original, never on to another copy.
+    world.publish(
+        "three.test/",
+        rss(&[("1", "https://two.test/copy", "A correction")]),
+    );
+    both.subscribe("http://three.test/").await;
+    world.poll_due().await;
+    let inbox = both.inbox().await;
+    let correction = inbox
+        .iter()
+        .find(|item| item.body == "A correction")
+        .unwrap();
+    assert_eq!(correction.duplicate_of, None);
+
+    // For whoever does not have the original, nothing is a copy.
+    let inbox = only_two.inbox().await;
+    assert_eq!(inbox.len(), 4);
+    assert!(inbox.iter().all(|item| item.duplicate_of.is_none()));
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn every_subscriber_is_reached_through_the_queue() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a"), ("2", "/2", "b")]));
+    let mut tenants = Vec::new();
+    for _ in 0..5 {
+        let tenant = world.tenant().await;
+        tenant.subscribe("http://blog.test/feed").await;
+        tenants.push(tenant);
+    }
+    world.poll_due().await;
+    assert_eq!(count("app.tenant_items").await, 2 * 2); // one page, see worker()
+    let mut runs = 0;
+    while world.ingest.run_fanout_once().await.unwrap() {
+        runs += 1;
+    }
+    assert_eq!(runs, 2);
+    for tenant in tenants {
+        assert_eq!(tenant.delivered().await, 2);
+    }
+    assert_eq!(count("pgmq.q_fanout").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_first_poll_keeps_the_newest_and_later_bursts_lose_nothing() {
+    let world = World::new().await;
+    world.publish("many.test/", many(120));
+    let tenant = world.tenant().await;
+    tenant.subscribe("http://many.test/").await;
+    world.poll_due().await;
+    assert_eq!(tenant.delivered().await, 50);
+    assert_eq!(count("app.feed_items").await, 120);
+
+    // More than one batch, which takes several polls a minute apart.
+    world.publish("many.test/", many(120 + 2500));
+    for done in [1000, 2000, 2500] {
+        world.poll_all().await;
+        assert_eq!(tenant.delivered().await, 50 + done);
+        let soon = "app.feeds WHERE next_fetch_at < now() + interval '61 seconds'";
+        assert_eq!(count(soon).await, i64::from(done < 2500));
+    }
+    world.poll_all().await;
+    assert_eq!(world.requests(), 1 + 4);
+    assert_eq!(tenant.delivered().await, 50 + 2500);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_document_of_countless_tiny_entries_is_refused() {
+    let world = World::new().await;
+    let entries = "<item><guid>1</guid></item>".repeat(100_000);
+    let document = format!("<rss version='2.0'><channel>{entries}</channel></rss>");
+    world.publish("tiny.test/", document);
+    let tenant = world.tenant().await;
+    tenant.subscribe("http://tiny.test/").await;
+    world.poll_due().await;
+    let feed = tenant.feed().await;
+    assert_eq!(
+        (feed.health.as_str(), feed.last_error.as_deref()),
+        ("degraded", Some("too_large"))
+    );
+    assert_eq!(count("app.feed_items").await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn pushed_documents_need_a_signature_and_are_sealed_in_the_queue() {
+    use hmac::{Hmac, KeyInit, Mac};
+    let world = World::new().await;
+    let (tenant, other) = (world.tenant().await, world.tenant().await);
+    let mut tx = tenant.begin().await;
+    let (feed, secret) = subscriptions::add_webhook(&mut tx, &key_ring(), "CI")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let body = rss(&[("1", "https://ci.test/1", "pushed-content")]);
+    let sign = |key: &str, body: &str| {
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let tag = mac.finalize().into_bytes();
+        format!("sha256={}", data_encoding::HEXLOWER.encode(&tag))
+    };
+    let good = sign(secret.as_str(), &body);
+    let push = async |feed, signature: &str, body: &str| {
+        webhook::accept(&world.web, &key_ring(), feed, signature, body.as_bytes())
+            .await
+            .unwrap()
+    };
+    assert!(!push(feed, "", &body).await);
+    assert!(!push(feed, &sign("wrong", &body), &body).await);
+    assert!(!push(feed, &good, "tampered").await);
+    assert!(!push(Uuid::new_v4(), &good, &body).await);
+    assert_eq!(count("pgmq.q_webhook").await, 0);
+
+    assert!(push(feed, &good, &body).await);
+    let plain = "pgmq.q_webhook WHERE message::text LIKE '%pushed%'
+                 OR position('pushed'::bytea IN decode(message->>'sealed', 'base64')) > 0";
+    assert_eq!((count("pgmq.q_webhook").await, count(plain).await), (1, 0));
+    let secret_text = format!(
+        "app.webhooks WHERE position('{}'::bytea IN secret) > 0",
+        secret.as_str()
+    );
+    assert_eq!(
+        (count("app.webhooks").await > 0, count(&secret_text).await),
+        (true, 0)
+    );
+
+    assert!(world.ingest.run_webhook_once().await.unwrap());
+    assert!(!world.ingest.run_webhook_once().await.unwrap());
+    assert_eq!(tenant.inbox().await[0].body, "pushed-content");
+    assert!(other.inbox().await.is_empty());
+
+    // A document that is not a feed is reported, and does not block the queue.
+    assert!(push(feed, &sign(secret.as_str(), "junk"), "junk").await);
+    assert!(world.ingest.run_webhook_once().await.unwrap());
+    assert_eq!(count("pgmq.q_webhook").await, 0);
+    let shown = tenant.feed().await;
+    assert_eq!(shown.last_error.as_deref(), Some("not_a_feed"));
+    assert_eq!(shown.health, "degraded");
+
+    let mut tx = tenant.begin().await;
+    subscriptions::remove(&mut tx, feed).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(!push(feed, &good, &body).await);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_loops_do_all_this_unattended_and_stop_when_told() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a")]));
+    let (stop, stopping) = watch::channel(false);
+    let polls = tokio::spawn(world.ingest.clone().run_polls(stopping.clone()));
+    let queue = tokio::spawn(world.ingest.clone().run_queue(Queue::Fanout, stopping));
+    let mut tenants = Vec::new();
+    for _ in 0..3 {
+        let tenant = world.tenant().await;
+        tenant.subscribe("http://blog.test/feed").await;
+        tenants.push(tenant);
+    }
+    for tenant in &tenants {
+        for attempt in 0.. {
+            if tenant.delivered().await == 1 {
+                break;
+            }
+            assert!(attempt < 100, "nothing was delivered");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+    world.unpublish("blog.test/feed");
+    stop.send_replace(true);
+    for task in [polls, queue] {
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(count("app.feeds WHERE lease IS NOT NULL").await, 0);
+}

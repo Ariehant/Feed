@@ -11,6 +11,7 @@ for name in postgres migrator web worker superadmin pgbouncer; do
     file="secrets/db_${name}_password"
     [[ -s $file ]] || openssl rand -hex 32 >"$file"
 done
+[[ -s secrets/s3_secret_access_key ]] || openssl rand -hex 32 >secrets/s3_secret_access_key
 # Key ring for envelope encryption; the first line is the active key.
 [[ -s secrets/kek ]] || printf 'dev:%s\n' "$(openssl rand -base64 32)" >secrets/kek
 # Empty until you put your own credentials in; compose needs the files to exist.
