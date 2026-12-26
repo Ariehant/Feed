@@ -82,7 +82,10 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.feed_items (feed_id, entry_key, item_id)
          SELECT $2, uuid_send($2), $2 WHERE $1::uuid IS NOT NULL",
         "INSERT INTO app.subscriptions (tenant_id, feed_id) VALUES ($1, $2)",
-        "INSERT INTO app.tenant_items (tenant_id, item_id, feed_id) VALUES ($1, $2, $2)",
+        // Waits for the tenant's own model, so that the job below has a purpose.
+        // Expiry, in another test, deletes jobs without one.
+        "INSERT INTO app.tenant_items (tenant_id, item_id, feed_id, own_model)
+         VALUES ($1, $2, $2, true)",
         "INSERT INTO app.webhooks (feed_id, tenant_id, secret) VALUES ($2, $1, '')",
         "INSERT INTO app.classifications
              (item_id, tier, priority_hint, model_score, entities, summary, model_version, prompt_version)
