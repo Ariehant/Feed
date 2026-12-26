@@ -10,7 +10,7 @@ updates:
     directory: /
     schedule: { interval: weekly }
   - package-ecosystem: docker
-    directories: [/, /deploy/postgres, /deploy/caddy, /deploy/objects]
+    directories: [/, /deploy/postgres, /deploy/caddy, /deploy/search, /deploy/objects]
     schedule: { interval: weekly }
     ignore:
       # A Postgres major upgrade needs a data migration, not a version bump.
@@ -19,6 +19,10 @@ updates:
   - package-ecosystem: docker-compose
     directory: /
     schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /scripts/e2e
+    schedule: { interval: weekly }
+    cooldown: { default-days: 7 }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }

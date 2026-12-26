@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Documentation: Feed</title>
+<meta name="description" content="How to add sources, how items are sorted, the keys, and how to send items by webhook.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/site.css">
+</head>
+<body>
+<header>
+<a class="brand" href="/">Feed</a>
+<a href="/pricing">Pricing</a>
+<a href="/docs">Docs</a>
+<a href="/login">Sign in</a>
+<a class="go" href="/signup">Sign up</a>
+</header>
+<main class="text">
+<h1>Documentation</h1>
+<h2 id="sources">Add sources</h2>
+<p>Under Sources, enter an address. It can be:</p>
+<ul>
+<li>an RSS, Atom or JSON Feed document,</li>
+<li>CISA&#8217;s catalog of exploited flaws: <code>https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json</code></li>
+<li>GitHub&#8217;s advisories: <code>https://api.github.com/advisories</code></li>
+</ul>
+<p>It must be public. Sources are fetched every 30 minutes, or as often as you choose, from every 15 minutes to once a day. A source that fails is tried again ever less often. Under Health you see why.</p>
+<h2 id="priorities">How items get their priority</h2>
+<p>A language model says what kind of item it is, which gives points. Each of your keywords in the text adds 15, up to 45. Each day of age takes one away, up to 20.</p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col">Kind</th><th scope="col">Points</th></tr></thead>
+<tbody>
+<tr><th scope="row">Exploited: a flaw in use by attackers, or with a public exploit</th><td>80</td></tr>
+<tr><th scope="row">Vulnerability: a new flaw, an advisory or a patch</th><td>55</td></tr>
+<tr><th scope="row">Research: original technical analysis</th><td>40</td></tr>
+<tr><th scope="row">Tooling: tools, libraries, data sets</th><td>30</td></tr>
+<tr><th scope="row">Not classified: too little to tell, or no answer</th><td>30</td></tr>
+<tr><th scope="row">News: incidents, companies, law, people</th><td>15</td></tr>
+<tr><th scope="row">Other: marketing, events, anything else</th><td>0</td></tr>
+</tbody>
+</table>
+</div>
+<p>75 points and more is P1, 50 is P2, 25 is P3, less is P4. An item can try to talk the model into another priority, since strangers write its text. Move it if it did.</p>
+<h2 id="keys">Keys</h2>
+<div class="scroll">
+<table>
+<tbody>
+<tr><th scope="row"><kbd>j</kbd> <kbd>k</kbd></th><td>next, previous item</td></tr>
+<tr><th scope="row"><kbd>1</kbd> to <kbd>4</kbd></th><td>set the priority. <kbd>4</kbd> moves it to the archive</td></tr>
+<tr><th scope="row"><kbd>a</kbd></th><td>archive, or bring back</td></tr>
+<tr><th scope="row"><kbd>r</kbd></th><td>mark as read, or unread</td></tr>
+<tr><th scope="row"><kbd>o</kbd></th><td>open the original in a new tab</td></tr>
+<tr><th scope="row"><kbd>c</kbd></th><td>copy the link</td></tr>
+<tr><th scope="row"><kbd>u</kbd></th><td>undo</td></tr>
+<tr><th scope="row"><kbd>Enter</kbd></th><td>read the item here</td></tr>
+<tr><th scope="row"><kbd>/</kbd></th><td>search</td></tr>
+<tr><th scope="row"><kbd>?</kbd></th><td>show the keys</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="webhooks">Webhooks</h2>
+<p>Create a webhook under Sources. You get an address and a key. Send an RSS, Atom or JSON Feed document there, with the hex HMAC-SHA256 of its bytes under that key in a header:</p>
+<pre>KEY=...   # the key you were shown
+URL=...   # the address
+SIGNATURE=$(openssl dgst -sha256 -hmac "$KEY" document.json | sed 's/.* //')
+curl --data-binary @document.json \
+  --header "x-hub-signature-256: sha256=$SIGNATURE" "$URL"</pre>
+<p>A JSON Feed document with one item looks like this. Items are told apart by their <code>id</code>.</p>
+<pre>{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "Scanner",
+  "items": [
+    { "id": "42", "title": "New host found", "content_text": "192.0.2.7 answers on port 22" }
+  ]
+}</pre>
+<h2 id="team">Teams</h2>
+<p>Everybody in a team works in the same inbox: if one of you archives an item, it is archived for all. The owner decides about sources, policies and people.</p>
+</main>
+<footer>
+<a href="/pricing">Pricing</a>
+<a href="/docs">Docs</a>
+<a href="/login">Sign in</a>
+</footer>
+</body>
+</html>

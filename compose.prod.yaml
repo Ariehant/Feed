@@ -34,6 +34,9 @@ services:
   migrate:
     build: !reset null
     image: ${FEED_MIGRATE_IMAGE:?set to name@sha256:digest}
+  search:
+    build: !reset null
+    image: ${FEED_SEARCH_IMAGE:?set to name@sha256:digest}
   postgres:
     build: !reset null
     image: ${FEED_POSTGRES_IMAGE:?set to name@sha256:digest}

@@ -76,7 +76,7 @@ pub async fn policy(tx: &mut TenantTx) -> Result<Policy, SettingsError> {
         .await?;
     let p1_last_day: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM app.tenant_items
-         WHERE priority = 1 AND delivered_at > now() - interval '1 day'",
+         WHERE filed IN (true, false) AND priority = 1 AND delivered_at > now() - interval '1 day'",
     )
     .fetch_one(&mut **tx)
     .await?;

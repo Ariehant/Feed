@@ -903,9 +903,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "feed-search"
+version = "0.1.0"
+dependencies = [
+ "feed-common",
+ "feed-db",
+ "feed-ingest",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "feed-testing"
 version = "0.1.0"
 dependencies = [
+ "feed-common",
  "feed-crypto",
  "feed-db",
  "secrecy",
@@ -920,6 +940,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-extra",
+ "blake3",
  "data-encoding",
  "feed-auth",
  "feed-classify",
@@ -928,8 +949,10 @@ dependencies = [
  "feed-db",
  "feed-ingest",
  "feed-mail",
+ "feed-search",
  "feed-testing",
  "hmac",
+ "qrcode",
  "reqwest",
  "secrecy",
  "serde",
@@ -959,6 +982,7 @@ dependencies = [
  "feed-fetch",
  "feed-ingest",
  "feed-mail",
+ "feed-search",
  "secrecy",
  "sqlx",
  "tokio",
@@ -2126,6 +2150,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace1a365f55004297f2cf24acfd96d02966246ca423385273b58a7dc873ee14d"
 
 [[package]]
 name = "quick-xml"

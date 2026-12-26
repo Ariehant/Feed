@@ -17,7 +17,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::{
     AppState,
     error::ApiError,
-    extract::Authenticated,
+    extract::{Authenticated, Manager},
     feeds::{begin, commit},
 };
 
@@ -56,7 +56,7 @@ async fn policy(
 
 async fn set_policy(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Json(body): Json<NewPolicy>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
@@ -75,7 +75,7 @@ async fn model(
 
 async fn set_model(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Json(body): Json<NewModel>,
 ) -> Result<StatusCode, ApiError> {
     let key = SecretString::from(body.api_key);
@@ -87,7 +87,7 @@ async fn set_model(
 
 async fn remove_model(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     settings::remove_model(&mut tx).await?;

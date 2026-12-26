@@ -43,6 +43,13 @@ impl Session {
     pub fn must_enrol_totp(&self) -> bool {
         self.role == Role::Superadmin && !self.totp_enabled
     }
+
+    /// Whether the user decides about sources, policies and people. Members
+    /// read and triage.
+    #[must_use]
+    pub fn manages(&self) -> bool {
+        self.role != Role::Member
+    }
 }
 
 /// The result of a sign-in step.

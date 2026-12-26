@@ -14,7 +14,8 @@ use feed_db::{TenantTx, keystore};
 use feed_fetch::Fetcher;
 use feed_ingest::{
     Ingest, Queue, Store,
-    subscriptions::{self, Changes, InboxItem, Subscription},
+    inbox::{self, Filter, Item},
+    subscriptions::{self, Changes, Subscription},
     webhook,
 };
 use feed_testing::{connect, key_ring, pool};
@@ -226,8 +227,8 @@ impl Tenant {
         feed
     }
 
-    async fn inbox(&self) -> Vec<InboxItem> {
-        subscriptions::inbox(&mut self.begin().await, None)
+    async fn inbox(&self) -> Vec<Item> {
+        inbox::list(&mut self.begin().await, Filter::default())
             .await
             .unwrap()
     }
@@ -265,7 +266,7 @@ async fn a_feed_is_fetched_once_for_all_its_subscribers() {
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0].url.as_deref(), Some("http://blog.test/post"));
         assert_eq!(inbox[0].title, "Title of /post");
-        assert_eq!(inbox[0].body, "Hello there");
+        assert_eq!(inbox[0].excerpt, "Hello there");
         assert_eq!(inbox[0].feed_id, feed);
         let shown = tenant.feed().await;
         assert_eq!(shown.health, "healthy");
@@ -499,7 +500,7 @@ async fn nobody_can_plant_content_under_anothers_link() {
     world.poll_due().await;
     let inbox = victim.inbox().await;
     assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].body, "Critical flaw, patch now");
+    assert_eq!(inbox[0].excerpt, "Critical flaw, patch now");
     assert_eq!(inbox[0].duplicate_of, None);
 
     // An exact copy, on the other hand, is stored only once.
@@ -572,7 +573,7 @@ async fn copies_from_a_tenants_other_feeds_are_marked() {
     let inbox = both.inbox().await;
     let correction = inbox
         .iter()
-        .find(|item| item.body == "A correction")
+        .find(|item| item.excerpt == "A correction")
         .unwrap();
     assert_eq!(correction.duplicate_of, None);
 
@@ -693,7 +694,7 @@ async fn pushed_documents_need_a_signature_and_are_sealed_in_the_queue() {
 
     assert!(world.ingest.run_webhook_once().await.unwrap());
     assert!(!world.ingest.run_webhook_once().await.unwrap());
-    assert_eq!(tenant.inbox().await[0].body, "pushed-content");
+    assert_eq!(tenant.inbox().await[0].excerpt, "pushed-content");
     assert!(other.inbox().await.is_empty());
 
     // A document that is not a feed is reported, and does not block the queue.

@@ -37,7 +37,7 @@ wait_for_status() {
 # Prints the name of the first secret that occurs in a file.
 find_secret() {
     local name
-    for name in secrets/db_* secrets/kek secrets/s3_secret_access_key; do
+    for name in secrets/db_* secrets/kek secrets/s3_secret_access_key secrets/search_master_key secrets/search_key; do
         if grep --quiet --fixed-strings -- "$(cut -d: -f2 "$name")" "$1"; then
             echo "$name"
             return 0
@@ -72,7 +72,7 @@ mailed_token() {
 scripts/dev-secrets.sh
 down
 compose --profile admin build
-compose up --detach --wait web worker caddy mail objects feeds model
+compose up --detach --wait web worker search caddy mail objects feeds model
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -136,15 +136,17 @@ wait_for() {
 api POST /api/feeds '{"url": "http://feeds.example.com/feed.xml"}' >/dev/null
 api POST /api/feeds '{"url": "http://inside.example.com/feed.xml"}' >/dev/null
 wait_for "the item did not arrive" /api/items \
-    'length == 1 and .[0].title == "Smoke advisory" and .[0].body == "Found by the smoke test"'
+    'length == 1 and .[0].title == "Smoke advisory" and .[0].excerpt == "Found by the smoke test"'
 [[ $(compose exec -T objects sh -c 'find /data/feed/raw /data/feed/warc -type f | wc -l') == 2 ]] ||
     fail "the originals are not in object storage"
 compose logs feeds | grep --quiet --fixed-strings '(+https://example.com/crawler)' || fail "no contact URL was sent"
 pass "a feed is fetched, stored and delivered"
 
 wait_for "the item was not classified" /api/items \
-    '.[0] | .state == "classified" and .tier == "exploited" and .priority == 1
-        and .entities == [{"kind": "product", "value": "Smoke advisory"}]'
+    '.[0] | .state == "classified" and .tier == "exploited" and .priority == 1 and .summary == "The smoke test found it."'
+item=$(api GET /api/items | jq --raw-output '.[0].id')
+[[ $(api GET "/api/items/$item" | jq --compact-output .entities) == '[{"kind":"product","value":"Smoke advisory"}]' ]] ||
+    fail "an entity that is not in the text was kept, or one that is was lost"
 took=$((SECONDS - signed_up_at))
 ((took < 180)) || fail "the first classified item took $took s"
 [[ $(compose logs model | grep --count '"uri":"/v1/chat/completions"') == 1 ]] || fail "not exactly one model call"
@@ -165,6 +167,19 @@ curl --noproxy '*' --silent --fail --max-time 20 --cacert "$work/ca.crt" --data-
     fail "a signed document was refused"
 wait_for "the pushed item did not arrive" /api/items 'any(.[]; .title == "Pushed item")'
 pass "a signed webhook document is delivered"
+
+wait_for "the item is not found by search" "/api/search?q=smoke%20advisory" 'any(.[]; .title == "Smoke advisory")'
+pass "search finds the item"
+
+# The app itself, in a browser that trusts exactly this server's key.
+compose exec -T postgres psql --username postgres --dbname feed --quiet --command \
+    "UPDATE app.tenants SET plan = 'team' WHERE id = (SELECT tenant_id FROM app.users WHERE email = '$email')"
+npm --prefix scripts/e2e ci --ignore-scripts --no-audit --no-fund --silent
+spki=$(tls -tls1_2 | openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
+E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAIL=$email E2E_PASSWORD=$password \
+    NODE_EXTRA_CA_CERTS=$work/ca.crt NO_PROXY=localhost,127.0.0.1 \
+    npm --prefix scripts/e2e test >"$work/e2e" 2>&1 || fail "$(<"$work/e2e")"
+pass "the app works in a browser: $(sed -n 's/^ℹ pass //p' "$work/e2e") tests"
 
 # Rotate the master key: add a new one, re-wrap, then drop the old one.
 mkdir -m 0700 "$work/secrets"

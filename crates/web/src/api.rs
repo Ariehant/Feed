@@ -1,6 +1,6 @@
 //! `/api/auth`: accounts, sessions, second factor and OAuth.
 
-use std::sync::Arc;
+use std::{fmt::Write, sync::Arc};
 
 use axum::{
     Json, Router,
@@ -15,6 +15,7 @@ use feed_auth::{
     oauth::{Flow, Provider},
 };
 use feed_crypto::Token;
+use qrcode::{Color, QrCode};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -33,6 +34,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/csrf", get(csrf))
         .route("/signup", post(sign_up))
         .route("/verify-email", post(verify_email))
+        .route("/accept-invitation", post(accept_invitation))
         .route("/login", post(login))
         .route("/login/totp", post(login_totp))
         .route("/logout", post(logout))
@@ -44,6 +46,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/totp/setup", post(totp_setup))
         .route("/totp/enable", post(totp_enable))
         .route("/totp/disable", post(totp_disable))
+        .route("/providers", get(providers))
         .route("/oauth/{provider}/start", get(oauth_start))
         .route("/oauth/{provider}/callback", get(oauth_callback))
         .layer(SetResponseHeaderLayer::overriding(
@@ -93,6 +96,17 @@ struct Me {
     totp_enrolment_required: bool,
 }
 
+/// The secret again as a QR code, for the phone's camera.
+#[derive(Serialize)]
+struct TotpEnrolment {
+    #[serde(flatten)]
+    setup: TotpSetup,
+    /// Modules per side, including the quiet zone.
+    qr_size: usize,
+    /// The dark modules, as an SVG path in units of one module.
+    qr_path: String,
+}
+
 #[derive(Serialize)]
 struct RecoveryCodes {
     recovery_codes: Vec<String>,
@@ -133,6 +147,17 @@ async fn verify_email(
     Json(body): Json<TokenBody>,
 ) -> Result<StatusCode, ApiError> {
     state.auth.verify_email(&body.token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn accept_invitation(
+    State(state): AppStateRef,
+    Json(body): Json<ResetBody>,
+) -> Result<StatusCode, ApiError> {
+    state
+        .auth
+        .accept_invitation(&body.token, &body.password)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -237,8 +262,28 @@ async fn revoke_all(
 async fn totp_setup(
     State(state): AppStateRef,
     SignedInSession(session): SignedInSession,
-) -> Result<Json<TotpSetup>, ApiError> {
-    Ok(Json(state.auth.set_up_totp(&session).await?))
+) -> Result<Json<TotpEnrolment>, ApiError> {
+    let setup = state.auth.set_up_totp(&session).await?;
+    let (qr_size, qr_path) = draw_qr(&setup.uri)?;
+    Ok(Json(TotpEnrolment {
+        setup,
+        qr_size,
+        qr_path,
+    }))
+}
+
+fn draw_qr(text: &str) -> Result<(usize, String), ApiError> {
+    const QUIET: usize = 4;
+    let code = QrCode::new(text).map_err(|error| AuthError::Internal(error.to_string().into()))?;
+    let width = code.width();
+    let mut path = String::new();
+    for (index, color) in code.to_colors().into_iter().enumerate() {
+        if color == Color::Dark {
+            let (x, y) = (QUIET + index % width, QUIET + index / width);
+            let _ = write!(path, "M{x} {y}h1v1h-1z");
+        }
+    }
+    Ok((width + 2 * QUIET, path))
 }
 
 async fn totp_enable(
@@ -262,6 +307,12 @@ async fn totp_disable(
 ) -> Result<(CookieJar, StatusCode), ApiError> {
     let token = state.auth.disable_totp(&session, &body.code).await?;
     Ok((with_session(jar, &token), StatusCode::NO_CONTENT))
+}
+
+/// Which providers the sign-in page can offer.
+async fn providers(State(state): AppStateRef) -> Json<Vec<&'static str>> {
+    let kinds = state.providers.iter();
+    Json(kinds.map(|provider| provider.kind.as_str()).collect())
 }
 
 fn find_provider<'a>(state: &'a AppState, name: &str) -> Result<&'a Provider, ApiError> {
@@ -318,7 +369,7 @@ async fn oauth_callback(
             let target = if signed_in.awaiting_totp {
                 "/login/totp"
             } else {
-                "/"
+                "/app"
             };
             (with_session(jar, &signed_in.token), Redirect::to(target)).into_response()
         }

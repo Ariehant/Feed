@@ -5,6 +5,9 @@
 
 mod feeds;
 mod settings;
+mod site;
+mod team;
+mod triage;
 
 use std::{
     collections::HashMap,
@@ -26,8 +29,10 @@ use feed_auth::{
     password::BreachList,
     totp,
 };
+use feed_common::config::Env;
 use feed_mail::Email;
-use feed_testing::{connect, key_ring, pool};
+use feed_search::Search;
+use feed_testing::{connect, key_ring, pool, search_env};
 use feed_web::AppState;
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -91,6 +96,10 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
+        Self::with_search(&search_env()).await
+    }
+
+    async fn with_search(search: &Env) -> Self {
         let mock = mock_server().await;
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let provider = |kind, profile_path: &str| Provider {
@@ -116,9 +125,10 @@ impl Server {
             ],
             pool: pool("feed_web").await,
             ring: key_ring(),
+            search: Search::from_env(search).unwrap(),
         };
         Self {
-            app: feed_web::app(feed_web::api(Arc::new(state))),
+            app: feed_web::app(feed_web::api(Arc::new(state)).merge(feed_web::site())),
         }
     }
 
@@ -769,7 +779,7 @@ async fn oauth_creates_then_reuses_an_account() {
     ] {
         let mut browser = server.browser().await;
         let reply = browser.oauth("github", &profile).await;
-        assert_eq!(reply.location(), "/");
+        assert_eq!(reply.location(), "/app");
         assert_eq!(browser.get("/me").await.body["email"], email);
         assert!(!browser.cookies.contains_key("__Host-oauth"));
     }
@@ -897,5 +907,30 @@ async fn no_credential_is_stored_in_plain_text() {
         ("reset token bytes", hex(reset.as_bytes())),
     ] {
         assert!(!dump.contains(&value), "{what} is stored in plain text");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn people_who_sign_in_at_the_same_moment_do_not_block_each_other() {
+    let server = Server::start().await;
+    let (_, email) = server.signed_in().await;
+    for _ in 0..10 {
+        let mut browsers = Vec::new();
+        for _ in 0..4 {
+            browsers.push(server.browser().await);
+        }
+        let [a, b, c, d] = browsers.as_mut_slice() else {
+            unreachable!()
+        };
+        let replies = tokio::join!(
+            a.login(&email, PASSWORD),
+            b.login(&email, PASSWORD),
+            c.login(&email, PASSWORD),
+            d.login(&email, PASSWORD),
+        );
+        for reply in [replies.0, replies.1, replies.2, replies.3] {
+            reply.expect(StatusCode::OK);
+        }
     }
 }

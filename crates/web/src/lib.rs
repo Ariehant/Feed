@@ -6,7 +6,11 @@ mod csrf;
 mod error;
 mod extract;
 mod feeds;
+mod items;
+mod plan;
 mod settings;
+mod site;
+mod team;
 
 use std::{sync::Arc, time::Duration};
 
@@ -19,6 +23,7 @@ use axum::{
 };
 use feed_auth::{Auth, oauth::Provider};
 use feed_crypto::KeyRing;
+use feed_search::Search;
 use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
@@ -30,8 +35,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const SECURITY_HEADERS: [(HeaderName, &str); 5] = [
     (
         header::CONTENT_SECURITY_POLICY,
+        // Trusted Types: the browser refuses to turn any string into markup.
         "default-src 'self'; base-uri 'none'; form-action 'self'; \
-         frame-ancestors 'none'; object-src 'none'",
+         frame-ancestors 'none'; object-src 'none'; \
+         require-trusted-types-for 'script'; trusted-types 'none'",
     ),
     (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     (header::REFERRER_POLICY, "no-referrer"),
@@ -51,6 +58,7 @@ pub struct AppState {
     pub providers: Vec<Provider>,
     pub pool: PgPool,
     pub ring: Arc<KeyRing>,
+    pub search: Search,
 }
 
 /// The JSON API.
@@ -58,7 +66,15 @@ pub fn api(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api/auth", api::router(state.clone()))
         .merge(feeds::router(state.clone()))
+        .merge(items::router(state.clone()))
+        .merge(plan::router(state.clone()))
+        .merge(team::router(state.clone()))
         .merge(settings::router(state))
+}
+
+/// The pages: public ones, and the app that uses the API.
+pub fn site() -> Router {
+    site::router()
 }
 
 /// Wraps `routes` in the middleware every endpoint must have.
@@ -119,6 +135,7 @@ mod tests {
         let (_, csp) = &SECURITY_HEADERS[0];
         assert!(csp.contains("default-src 'self'"));
         assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(csp.contains("trusted-types 'none'"));
         assert!(!csp.contains("unsafe-"));
     }
 

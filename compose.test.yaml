@@ -8,5 +8,8 @@ services:
   pgbouncer:
     ports: ["127.0.0.1:${FEED_TEST_POOL_PORT:-56432}:6432"]
     networks: [data, pool, host-access]
+  search:
+    ports: ["127.0.0.1:${FEED_TEST_SEARCH_PORT:-57700}:7700"]
+    networks: [search, host-access]
 networks:
   host-access:

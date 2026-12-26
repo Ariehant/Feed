@@ -1,4 +1,4 @@
-//! `/api/feeds`, `/api/webhooks`, `/api/items`: what a tenant reads. And
+//! `/api/feeds` and `/api/webhooks`: what a tenant subscribes to. And
 //! `/api/hooks/{id}`, where webhook senders deliver.
 
 use std::sync::Arc;
@@ -6,20 +6,24 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, patch, post},
 };
 use feed_db::TenantTx;
 use feed_ingest::{
-    subscriptions::{self, Changes, InboxItem, Subscription, SubscriptionError},
+    subscriptions::{self, Changes, Subscription, SubscriptionError},
     webhook,
 };
 use serde::{Deserialize, Serialize};
 use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 
-use crate::{AppState, error::ApiError, extract::Authenticated};
+use crate::{
+    AppState,
+    error::ApiError,
+    extract::{Authenticated, Manager},
+};
 
 /// Senders are programs without cookies; their signature takes the place of the
 /// CSRF token, so [`csrf::protect`](crate::csrf::protect) lets this path pass.
@@ -32,7 +36,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/feeds", get(list).post(add))
         .route("/api/feeds/{id}", patch(update).delete(remove))
         .route("/api/webhooks", post(add_webhook))
-        .route("/api/items", get(items))
         .route(&format!("{HOOKS}{{id}}"), post(deliver))
         .layer(SetResponseHeaderLayer::overriding(
             header::CACHE_CONTROL,
@@ -51,11 +54,6 @@ struct NewFeed {
 #[derive(Deserialize)]
 struct NewWebhook {
     name: String,
-}
-
-#[derive(Deserialize)]
-struct Filter {
-    priority: Option<i16>,
 }
 
 #[derive(Serialize)]
@@ -93,7 +91,7 @@ async fn list(
 
 async fn add(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Json(body): Json<NewFeed>,
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
@@ -104,7 +102,7 @@ async fn add(
 
 async fn update(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Path(feed): Path<Uuid>,
     Json(body): Json<Changes>,
 ) -> Result<StatusCode, ApiError> {
@@ -116,7 +114,7 @@ async fn update(
 
 async fn remove(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Path(feed): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
@@ -127,7 +125,7 @@ async fn remove(
 
 async fn add_webhook(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Manager(session): Manager,
     Json(body): Json<NewWebhook>,
 ) -> Result<(StatusCode, Json<AddedWebhook>), ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
@@ -139,15 +137,6 @@ async fn add_webhook(
         secret: secret.as_str().to_owned(),
     };
     Ok((StatusCode::CREATED, Json(added)))
-}
-
-async fn items(
-    State(state): AppStateRef,
-    Authenticated(session): Authenticated,
-    Query(filter): Query<Filter>,
-) -> Result<Json<Vec<InboxItem>>, ApiError> {
-    let mut tx = begin(&state, session.tenant_id).await?;
-    Ok(Json(subscriptions::inbox(&mut tx, filter.priority).await?))
 }
 
 async fn deliver(

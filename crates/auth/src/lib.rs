@@ -5,6 +5,7 @@ mod mfa;
 pub mod oauth;
 pub mod password;
 mod session;
+mod team;
 mod throttle;
 pub mod totp;
 
@@ -19,6 +20,7 @@ use url::Url;
 
 pub use mfa::TotpSetup;
 pub use session::{Role, Session, SessionInfo, SignedIn};
+pub use team::{Invitation, Member, Team};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -34,6 +36,8 @@ pub enum AuthError {
     Code,
     #[error("not possible in the current state")]
     Conflict,
+    #[error("the plan has no seat left")]
+    Seats,
     #[error("not allowed")]
     Forbidden,
     #[error("too many attempts; retry in {0} seconds")]

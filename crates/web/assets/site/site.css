@@ -1,0 +1,49 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f7f8f8; --panel: #ffffff; --ink: #14191d; --muted: #56616b; --line: #d9dfe3; --accent: #0a5f55; --on-accent: #fff;
+  --p1: #b3231a; --p2: #8a5200; --p3: #1c5a9e; --p4: #5a646d;
+  --mono: ui-monospace, "SF Mono", "Cascadia Code", "Roboto Mono", Menlo, Consolas, monospace;
+  font: 17px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0e1113; --panel: #15191c; --ink: #e6eaed; --muted: #97a3ad; --line: #2a3137; --accent: #55c7b4; --on-accent: #06211d;
+    --p1: #ff8b80; --p2: #eeb259; --p3: #86b7f5; --p4: #9aa5ae;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); overflow-wrap: break-word; }
+body > header, body > footer, main > section, main.text { max-width: 66rem; margin: 0 auto; padding-left: 1.25rem; padding-right: 1.25rem; }
+h1, h2, h3, p, ol, ul, dl, dd { margin: 0; }
+a { color: var(--accent); text-underline-offset: 0.2em; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+code { font: 0.88em var(--mono); }
+pre { margin: 0; padding: 1rem; overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font: 0.82rem/1.55 var(--mono); }
+body > header { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1.6rem; padding-top: 1.1rem; padding-bottom: 1.1rem; }
+body > header a { color: var(--ink); text-decoration: none; }
+body > header a:hover { text-decoration: underline; }
+.brand { margin-right: auto; font-weight: 750; font-size: 1.3rem; letter-spacing: -0.03em; }
+.brand::before { content: ""; display: inline-block; width: 0.55em; height: 0.8em; margin-right: 0.45em; background: linear-gradient(var(--p1) 0 34%, var(--p2) 0 67%, var(--p3) 0); }
+.go, body > header a.go { display: inline-block; padding: 0.5rem 1.1rem; border-radius: 6px; background: var(--accent); color: var(--on-accent); text-decoration: none; }
+.lead { padding-top: 4.5rem; padding-bottom: 3.5rem; }
+.lead h1 { font-size: clamp(2.1rem, 5.5vw, 3.6rem); line-height: 1.08; letter-spacing: -0.035em; max-width: 17ch; text-wrap: balance; }
+.lead p { margin: 1.3rem 0 1.8rem; max-width: 34rem; font-size: 1.12rem; color: var(--muted); }
+/* The four priorities, as the page's only illustration. */
+.ladder { list-style: none; padding: 0; border-top: 1px solid var(--line); }
+.ladder li { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr) minmax(0, 1.2fr); gap: 0.25rem 1.5rem; align-items: baseline; padding: 1.05rem 0 1.05rem 1rem; border-bottom: 1px solid var(--line); border-left: 5px solid var(--mark); }
+.ladder b { font: 700 1.5rem/1 var(--mono); color: var(--mark); }
+.ladder span { font-weight: 600; } .ladder p { color: var(--muted); font-size: 0.95rem; }
+.p1 { --mark: var(--p1); } .p2 { --mark: var(--p2); } .p3 { --mark: var(--p3); } .p4 { --mark: var(--p4); }
+.pairs { padding-top: 4rem; padding-bottom: 2rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 2.2rem 2.5rem; }
+.pairs h2 { font-size: 1.08rem; } .pairs p { margin-top: 0.35rem; color: var(--muted); font-size: 0.97rem; }
+body > footer { display: flex; flex-wrap: wrap; gap: 0.4rem 1.5rem; margin-top: 3rem; padding-top: 1.5rem; padding-bottom: 2.5rem; font-size: 0.9rem; color: var(--muted); }
+main.text { max-width: 46rem; padding-top: 2.5rem; }
+.text > * + * { margin-top: 1rem; }
+.text h1 { font-size: 2.1rem; letter-spacing: -0.03em; line-height: 1.15; }
+.text h2 { font-size: 1.3rem; margin-top: 2.6rem; letter-spacing: -0.01em; }
+.text ul, .text ol { padding-left: 1.3rem; } .text li + li { margin-top: 0.3rem; }
+.scroll { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.95rem; }
+th, td { text-align: left; vertical-align: top; padding: 0.6rem 1.2rem 0.6rem 0; border-bottom: 1px solid var(--line); }
+kbd { display: inline-block; min-width: 1.8em; padding: 0 0.45em; text-align: center; font: 0.85em/1.6 var(--mono); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; background: var(--panel); }
+@media (max-width: 40rem) { .ladder li { grid-template-columns: 3rem 1fr; } .ladder p { grid-column: 2; } body > header { gap: 0.5rem 0.75rem; font-size: 0.88rem; } .brand { font-size: 1.15rem; } body > header a.go { padding: 0.3rem 0.6rem; } .lead { padding-top: 2.5rem; } }

@@ -2,22 +2,24 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M3** (accounts, tenancy, encryption, fetch pool, classification). People
-can sign up, subscribe to feeds and read what arrives, sorted into four
-priorities, through the JSON API. The UI comes later, so the pages that emailed
-links point to do not exist yet.
+Status: **M4** (accounts, tenancy, encryption, fetch pool, classification, UI).
+People can sign up, subscribe to feeds and work through what arrives, sorted into
+four priorities, alone or as a team. Billing, onboarding and push come later:
+until then, plan limits on sources, items and retention are shown but not
+enforced.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `crates/web` | HTTP application |
-| `crates/worker` | Polls feeds, delivers and classifies items, sends queued mail, deletes expired rows |
+| `crates/web` | HTTP application, and the pages in `assets/` that it serves |
+| `crates/worker` | Polls feeds, delivers, classifies and indexes items, sends queued mail, deletes expired rows |
 | `crates/admin` | Operator commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
 | `crates/classify` | Model client, prompt, scoring, policies |
+| `crates/search` | Full-text search with Meilisearch |
 | `crates/mail` | Encrypted mail queue and SMTP |
 | `crates/crypto` | Envelope encryption, random tokens |
 | `crates/migrate` | Applies migrations and exits; the only binary with DDL rights |
@@ -25,22 +27,24 @@ links point to do not exist yet.
 | `crates/common` | Configuration, logging, health checks, shutdown |
 | `crates/testing` | Support for integration tests |
 | `crates/ffi` | libsodium binding; the only crate where `unsafe` and C are allowed |
-| `deploy/` | Postgres (with pgmq), pgBouncer, Caddy and a local object store |
+| `deploy/` | Postgres (with pgmq), pgBouncer, Caddy, Meilisearch and a local object store |
+| `scripts/e2e` | Tests of the UI in a real browser |
 
 ## Run it
 
-Needs Docker with Compose; the Rust toolchain installs itself through rustup.
+Needs Docker with Compose; the Rust toolchain installs itself through rustup. The smoke
+test also needs Node 22 and Chrome, or `E2E_BROWSER` with the path of a Chromium.
 
 ```sh
 scripts/dev-secrets.sh       # once: random credentials in ./secrets (gitignored)
 docker compose up --build
-curl --insecure https://localhost/healthz
 ```
+
+Then open <https://localhost> and accept the local certificate.
 
 All mail is caught locally: read it at <http://localhost:8025>.
 
-Caddy issues a local certificate for `localhost`, hence `--insecure`. There is no
-HTTP listener. If 443 is taken, set `FEED_HTTPS_PORT` and `FEED_PUBLIC_URL`.
+There is no HTTP listener. If 443 is taken, set `FEED_HTTPS_PORT` and `FEED_PUBLIC_URL`.
 `.env.example` lists every setting.
 
 No feed is fetched until you set `FEED_CRAWLER_CONTACT_URL` to a page of yours:
@@ -52,8 +56,8 @@ classified until you [connect a model](#connecting-a-model).
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the fetch pool and classification, on real Postgres and pgBouncer |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool and classification, on real Postgres, pgBouncer and Meilisearch |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, the UI in a browser, key rotation, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
@@ -61,6 +65,21 @@ classified until you [connect a model](#connecting-a-model).
 | `cargo deny check`, `cargo audit --deny warnings` | Advisories, licenses, sources |
 
 CI runs all of these except the timing on every push, and daily to catch new advisories.
+
+## UI
+
+Plain ES modules and CSS in `crates/web/assets`, compiled into the web binary.
+There is no build step and no third-party script.
+
+- `app/triage.js` holds the lists: Inbox, Archive, Digest and Search. A change is
+  shown at once and saved behind it, one after the other per item. After the last
+  answer the item takes on what the server says, so a failure undoes itself.
+- `app/main.js` holds the frame, navigation and keys. The keys are listed in the
+  app under `?`, and on `/docs`.
+- Text becomes a text node, always. The content security policy forbids inline
+  scripts and styles, and turning strings into markup (Trusted Types).
+- `site/` holds the public pages. A new file also needs a line in
+  `crates/web/src/site.rs`.
 
 ## Auth API
 
@@ -75,9 +94,11 @@ Everything is under `/api/auth`, takes and returns JSON, and reports failures as
 | `POST /login/totp` | `code` (from the app, or a recovery code) |
 | `POST /password/forgot` | `email` |
 | `POST /password/reset` | `token`, `password` |
+| `POST /accept-invitation` | `token`, `password` |
 | `POST /logout`, `GET /me` | |
 | `GET /sessions`, `DELETE /sessions`, `DELETE /sessions/{id}` | |
 | `POST /totp/setup`, `POST /totp/enable`, `POST /totp/disable` | `code`, except for setup |
+| `GET /providers` | the OAuth providers that are set up |
 | `GET /oauth/{github,google}/start` | navigate the browser there |
 
 Sessions end after 12 idle hours or 7 days. Signup and reset requests answer the
@@ -110,8 +131,9 @@ Same rules as the auth API: session cookie, CSRF token, JSON.
 | `POST /api/feeds` | `url`, `allowlisted` (optional) |
 | `PATCH /api/feeds/{id}` | `enabled`, `poll_minutes` (15 to 1440), `allowlisted`; any of them |
 | `DELETE /api/feeds/{id}` | |
-| `GET /api/items` | the newest 50; `?priority=1` to `4` for one bucket |
 | `POST /api/webhooks` | `name`; returns a path and a key, shown only once |
+
+Members may only read these.
 
 A `url` can be an RSS, Atom or JSON feed, `rsshub://<route>` if an instance is
 configured, CISA's KEV catalog
@@ -122,7 +144,46 @@ A webhook sender posts an RSS, Atom or JSON Feed document to the path it was
 given, with `x-hub-signature-256: sha256=<hex HMAC-SHA256 of the body>`, the same
 header GitHub uses.
 
-### How the pool works
+## Items
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/items` | 50 items, newest first; `?view=inbox` or `archive`, `priority=1` to `4`, `unread=true`, `before=<id>` for the next page |
+| `GET /api/items/{id}` | with its text, entities and copies |
+| `PATCH /api/items/{id}` | `status` (`unread`, `read`, `archived`), `priority` (1 to 4, or `null` for what the policy says); any of them |
+| `GET /api/digest` | P2 of the last day, P3 of the last 7 days |
+| `GET /api/search?q=` | the 50 best matches that contain every word |
+| `GET /api/overview` | unread counts, feeds that are down, too many P1 |
+| `GET /api/plan` | limits and usage |
+
+The archive holds what was archived and everything rated P4; the inbox holds the
+rest. Status and priority belong to the tenant, so a team shares them.
+
+### Search
+
+The worker copies title and text of each item into Meilisearch, with the ids of
+the feeds that brought it. A search asks for matches in the tenant's feeds, takes
+only ids from the answer, and reads the items from Postgres, where row level
+security decides. So a mistake in the index cannot show one tenant the items of
+another. The index can be lost or deleted: the worker notices and fills it again.
+
+The web process holds `search_key`, which can only search. It is derived from
+`search_master_key`, which `dev-secrets.sh` does for you. In production, make both
+in the same way.
+
+### Teams
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/team` | seats, members, invitations |
+| `POST /api/team/invitations` | `email`; Team only |
+| `DELETE /api/team/invitations/{id}`, `DELETE /api/team/{id}` | |
+
+An invitation is a link that works once, for 7 days. Members read and triage. Only
+the owner changes sources, policies, the model and the team. An address that has
+an account cannot join. Removing a member deletes their account.
+
+## How the pool works
 
 - Each feed is fetched once for all its subscribers, every 30 minutes unless one
   of them wants it more often. `app.claim_feeds` hands out feeds that are due, at
@@ -267,7 +328,7 @@ to read and write objects in it.
 - A new table needs a `tenant_id`, `ENABLE` and `FORCE ROW LEVEL SECURITY`, the
   tenant policy, explicit grants, and a row in `seed()` in
   `crates/db/tests/rls.rs`. The tests fail until it has them.
-- `feeds`, `items`, `feed_items` and `classifications` are shared and have no `tenant_id`. The web
+- `feeds`, `items`, `feed_items`, `classifications` and `search_queue` are shared and have no `tenant_id`. The web
   role sees a feed only through a subscription, and an item only if delivered.
 - Row level security also applies to `feed_migrator`: a migration that rewrites
   tenant rows silently matches none, unless it adds a policy for itself first.

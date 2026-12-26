@@ -5,7 +5,8 @@ use axum::{
 };
 use feed_auth::AuthError;
 use feed_classify::settings::SettingsError;
-use feed_ingest::{IngestError, subscriptions::SubscriptionError};
+use feed_ingest::{IngestError, inbox::InboxError, subscriptions::SubscriptionError};
+use feed_search::SearchError;
 
 /// Serialised as `{"error": "<code>"}`. Codes are part of the API.
 pub enum ApiError {
@@ -20,6 +21,8 @@ pub enum ApiError {
     Subscription(SubscriptionError),
     Ingest(IngestError),
     Settings(SettingsError),
+    Inbox(InboxError),
+    Search(SearchError),
 }
 
 impl From<AuthError> for ApiError {
@@ -46,6 +49,24 @@ impl From<SettingsError> for ApiError {
     }
 }
 
+impl From<InboxError> for ApiError {
+    fn from(error: InboxError) -> Self {
+        Self::Inbox(error)
+    }
+}
+
+impl From<SearchError> for ApiError {
+    fn from(error: SearchError) -> Self {
+        Self::Search(error)
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Auth(error.into())
+    }
+}
+
 fn internal(cause: &dyn std::fmt::Display) -> (StatusCode, &'static str) {
     tracing::error!(%cause, "request failed");
     (StatusCode::INTERNAL_SERVER_ERROR, "internal")
@@ -64,6 +85,7 @@ impl IntoResponse for ApiError {
                 AuthError::Token => (StatusCode::BAD_REQUEST, "invalid_token"),
                 AuthError::Code => (StatusCode::BAD_REQUEST, "invalid_code"),
                 AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
+                AuthError::Seats => (StatusCode::FORBIDDEN, "no_seat_left"),
                 AuthError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
                 AuthError::Throttled(_) => (StatusCode::TOO_MANY_REQUESTS, "throttled"),
                 AuthError::Provider(reason) => {
@@ -92,6 +114,15 @@ impl IntoResponse for ApiError {
                 SettingsError::Plan => (StatusCode::FORBIDDEN, "plan"),
                 SettingsError::Key(cause) => internal(cause),
                 SettingsError::Database(cause) => internal(cause),
+            },
+            Self::Search(SearchError::Server(cause)) => {
+                tracing::error!(%cause, "search is unavailable");
+                (StatusCode::SERVICE_UNAVAILABLE, "search_unavailable")
+            }
+            Self::Inbox(error) | Self::Search(SearchError::Database(error)) => match error {
+                InboxError::Priority => (StatusCode::UNPROCESSABLE_ENTITY, "priority"),
+                InboxError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                InboxError::Database(cause) => internal(cause),
             },
         };
         let mut response = (status, Json(serde_json::json!({ "error": code }))).into_response();

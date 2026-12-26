@@ -24,6 +24,9 @@ pub(crate) const SECOND_FACTOR: Limit = Limit::new("second-factor", 5);
 pub(crate) const MAIL_EMAIL: Limit = Limit::new("mail-email", 3);
 pub(crate) const MAIL_IP: Limit = Limit::new("mail-ip", 10);
 
+/// Invitations of one tenant, which could otherwise be withdrawn and repeated.
+pub(crate) const INVITE_TENANT: Limit = Limit::new("invite-tenant", 20);
+
 impl Limit {
     const fn new(scope: &'static str, free: i32) -> Self {
         Self { scope, free }
@@ -36,18 +39,22 @@ impl Limit {
 
     /// Counts an attempt, or refuses it if a delay is running. Counting before
     /// the outcome is known means parallel guesses cannot slip through.
+    ///
+    /// Not being blocked is written as 1970, not as `now()`: that is when the
+    /// statement began, which an attempt that began before it, but had to wait
+    /// for it, would find in the future.
     pub(crate) async fn attempt(self, pool: &PgPool, subject: &str) -> Result<(), AuthError> {
         let key = self.key(subject);
         let counted = sqlx::query(
             "INSERT INTO app.throttle AS t (key, attempts, last_attempt, blocked_until)
-             VALUES ($1, 1, now(), now())
+             VALUES ($1, 1, now(), 'epoch')
              ON CONFLICT (key) DO UPDATE SET
                  attempts = CASE WHEN t.last_attempt < now() - interval '1 day'
                                  THEN 1 ELSE t.attempts + 1 END,
                  last_attempt = now(),
                  blocked_until = CASE
                      WHEN t.last_attempt < now() - interval '1 day' OR t.attempts + 1 < $2
-                     THEN now()
+                     THEN 'epoch'
                      ELSE now() + interval '1 second'
                                   * least(900, 5 * 2 ^ least(t.attempts + 1 - $2, 10))
                  END
@@ -74,7 +81,7 @@ impl Limit {
 
     /// Forgets earlier attempts, after a success that proves who is asking.
     pub(crate) async fn clear(self, pool: &PgPool, subject: &str) -> Result<(), AuthError> {
-        sqlx::query("UPDATE app.throttle SET attempts = 0, blocked_until = now() WHERE key = $1")
+        sqlx::query("UPDATE app.throttle SET attempts = 0, blocked_until = 'epoch' WHERE key = $1")
             .bind(self.key(subject))
             .execute(pool)
             .await?;

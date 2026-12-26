@@ -9,12 +9,16 @@ publish.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 axum-extra.workspace = true
+blake3.workspace = true
+data-encoding.workspace = true
 feed-auth.workspace = true
 feed-classify.workspace = true
 feed-common.workspace = true
 feed-crypto.workspace = true
 feed-db.workspace = true
 feed-ingest.workspace = true
+feed-search.workspace = true
+qrcode.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -28,7 +32,6 @@ url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-data-encoding.workspace = true
 feed-mail.workspace = true
 feed-testing.workspace = true
 hmac.workspace = true

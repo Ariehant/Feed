@@ -10,7 +10,10 @@ use fake::{Authority, FakeModel, verdict};
 use feed_classify::{Classifier, Model, Work, settings};
 use feed_common::config::Env;
 use feed_db::{TenantTx, keystore};
-use feed_ingest::subscriptions::{self, InboxItem};
+use feed_ingest::{
+    inbox::{self, Filter, Item},
+    subscriptions,
+};
 use feed_testing::{connect, key_ring, pool};
 use reqwest::Certificate;
 use serde_json::json;
@@ -181,8 +184,8 @@ impl Tenant {
         status.own.unwrap().last_error
     }
 
-    async fn inbox(&self) -> Vec<InboxItem> {
-        subscriptions::inbox(&mut self.begin().await, None)
+    async fn inbox(&self) -> Vec<Item> {
+        inbox::list(&mut self.begin().await, Filter::default())
             .await
             .unwrap()
     }
@@ -265,8 +268,9 @@ async fn an_item_is_classified_once_and_scored_for_each_tenant() {
     );
     let item = &a.inbox().await[0];
     assert_eq!(item.summary.as_deref(), Some("Examplix has a flaw."));
+    let detail = inbox::detail(&mut a.begin().await, item.id).await.unwrap();
     assert_eq!(
-        item.entities,
+        detail.entities,
         Some(json!([{ "kind": "product", "value": "Examplix" }]))
     );
     assert_eq!(

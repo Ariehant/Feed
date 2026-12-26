@@ -8,6 +8,7 @@
 
 use std::{path::Path, sync::Arc};
 
+use feed_common::config::Env;
 use feed_crypto::KeyRing;
 use feed_db::{DbConfig, MIGRATOR};
 use secrecy::SecretString;
@@ -74,4 +75,18 @@ pub async fn pool(role: &str) -> PgPool {
 pub fn key_ring() -> Arc<KeyRing> {
     let text = "test:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
     Arc::new(KeyRing::parse(&SecretString::from(text)).unwrap())
+}
+
+/// Settings for connecting to the search server, as the web process and as the
+/// worker.
+#[must_use]
+pub fn search_env() -> Env {
+    let url = format!("http://127.0.0.1:{}", setting("FEED_TEST_SEARCH_PORT"));
+    let secrets = setting("FEED_TEST_SECRETS");
+    Env::from_fn(move |key| match key {
+        "FEED_SEARCH_URL" => Some(url.clone()),
+        "FEED_SEARCH_KEY_FILE" => Some(format!("{secrets}/search_key")),
+        "FEED_SEARCH_MASTER_KEY_FILE" => Some(format!("{secrets}/search_master_key")),
+        _ => None,
+    })
 }

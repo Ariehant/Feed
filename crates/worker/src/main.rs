@@ -1,5 +1,5 @@
 //! Background worker: polls feeds, delivers items, processes webhooks, classifies
-//! and scores items, sends queued email and deletes expired rows. It serves
+//! and scores items, keeps the search index up to date, sends queued email and deletes expired rows. It serves
 //! `/healthz` on its loopback interface only.
 
 use std::{
@@ -17,6 +17,7 @@ use feed_db::DbConfig;
 use feed_fetch::Fetcher;
 use feed_ingest::{Ingest, Queue, Store};
 use feed_mail::{Sender, SmtpConfig, SmtpSecurity};
+use feed_search::Indexer;
 use secrecy::ExposeSecret;
 use sqlx::PgPool;
 use tokio::{net::TcpListener, sync::watch, task::JoinSet, time::sleep};
@@ -51,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
     let classifier_pool = database.lazy_pool();
     let sender = Sender::new(pool.clone(), ring.clone(), smtp_config(&env)?)?;
     let ingest = Arc::new(ingest(&env, pool.clone(), ring.clone())?);
+    let indexer = Arc::new(Indexer::from_env(&env, pool.clone())?);
     let model = Model::from_env(&env)?;
     if model.is_none() {
         tracing::warn!(
@@ -82,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
     ] {
         jobs.spawn(classifier.clone().run(work, slots, stopping.clone()));
     }
+    jobs.spawn(indexer.run(stopping.clone()));
     jobs.spawn(purge_expired(pool.clone(), stopping.clone()));
     if may_crawl {
         jobs.spawn(ingest.run_polls(stopping));

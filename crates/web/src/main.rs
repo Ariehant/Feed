@@ -12,6 +12,7 @@ use feed_common::{
 };
 use feed_crypto::KeyRing;
 use feed_db::DbConfig;
+use feed_search::Search;
 use feed_web::AppState;
 use tokio::net::TcpListener;
 use url::Url;
@@ -50,11 +51,13 @@ async fn main() -> anyhow::Result<()> {
         providers: providers(&env)?,
         pool: pool.clone(),
         ring,
+        search: Search::from_env(&env)?,
     };
 
     let checked = pool.clone();
     let routes = health::router(move || feed_db::is_reachable(checked.clone()))
-        .merge(feed_web::api(Arc::new(state)));
+        .merge(feed_web::api(Arc::new(state)))
+        .merge(feed_web::site());
     let app = feed_web::app(routes);
 
     let stop = shutdown::signalled()?;

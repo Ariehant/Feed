@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, header, request::Parts},
 };
 use axum_extra::extract::CookieJar;
-use feed_auth::{Client, Session};
+use feed_auth::{AuthError, Client, Session};
 
 use crate::{AppState, cookies, error::ApiError};
 
@@ -93,6 +93,24 @@ impl FromRequestParts<Arc<AppState>> for Authenticated {
         let SignedInSession(session) = SignedInSession::from_request_parts(parts, state).await?;
         if session.must_enrol_totp() {
             return Err(ApiError::TotpRequired);
+        }
+        Ok(Self(session))
+    }
+}
+
+/// A user who decides for the tenant: about sources, policies and people.
+pub struct Manager(pub Session);
+
+impl FromRequestParts<Arc<AppState>> for Manager {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let Authenticated(session) = Authenticated::from_request_parts(parts, state).await?;
+        if !session.manages() {
+            return Err(AuthError::Forbidden.into());
         }
         Ok(Self(session))
     }

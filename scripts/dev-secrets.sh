@@ -12,6 +12,12 @@ for name in postgres migrator web worker superadmin pgbouncer; do
     [[ -s $file ]] || openssl rand -hex 32 >"$file"
 done
 [[ -s secrets/s3_secret_access_key ]] || openssl rand -hex 32 >secrets/s3_secret_access_key
+[[ -s secrets/search_master_key ]] || openssl rand -hex 32 >secrets/search_master_key
+# The web process's key, which can only search. Meilisearch derives it in the
+# same way, from the id that crates/search/src/lib.rs gives it.
+rm -f secrets/search_key
+printf 6c9d3f3e-6a0a-4a55-9b1a-2f6a5d6e1a01 |
+    openssl dgst -sha256 -hmac "$(<secrets/search_master_key)" | sed 's/.* //' >secrets/search_key
 # Key ring for envelope encryption; the first line is the active key.
 [[ -s secrets/kek ]] || printf 'dev:%s\n' "$(openssl rand -base64 32)" >secrets/kek
 # Empty until you put your own credentials in; compose needs the files to exist.

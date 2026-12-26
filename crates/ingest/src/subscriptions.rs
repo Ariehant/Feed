@@ -18,7 +18,6 @@ use crate::{
 const MAX_SUBSCRIPTIONS: i64 = 500;
 /// How many recent items a new subscriber gets at once.
 const BACKFILL: i32 = 50;
-const INBOX_PAGE: i64 = 50;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SubscriptionError {
@@ -64,31 +63,6 @@ pub struct Changes {
     pub poll_minutes: Option<i32>,
     /// Applies to items delivered from now on.
     pub allowlisted: Option<bool>,
-}
-
-#[derive(Debug, FromRow, Serialize)]
-pub struct InboxItem {
-    pub id: Uuid,
-    pub feed_id: Uuid,
-    pub url: Option<String>,
-    pub title: String,
-    /// Plain text. It may contain `<`, so escape it.
-    pub body: String,
-    pub duplicate_of: Option<Uuid>,
-    /// `waiting`, `classified`, `unclassified`, `failed` or `allowlisted`.
-    pub state: String,
-    /// 1 to 4, and the score it comes from. `None` until the item is scored.
-    pub priority: Option<i16>,
-    pub score: Option<i16>,
-    pub tier: Option<String>,
-    /// By the model, about text from strangers: escape it like `body`.
-    pub summary: Option<String>,
-    /// A list of `{"kind": …, "value": …}`.
-    pub entities: Option<serde_json::Value>,
-    #[serde(with = "time::serde::rfc3339::option")]
-    pub published_at: Option<OffsetDateTime>,
-    #[serde(with = "time::serde::rfc3339")]
-    pub delivered_at: OffsetDateTime,
 }
 
 /// # Errors
@@ -242,31 +216,4 @@ pub async fn remove(tx: &mut TenantTx, feed: Uuid) -> Result<(), SubscriptionErr
         return Err(SubscriptionError::NotFound);
     }
     Ok(())
-}
-
-/// The newest items, or the newest of one priority.
-///
-/// # Errors
-/// If the database is unavailable.
-pub async fn inbox(
-    tx: &mut TenantTx,
-    priority: Option<i16>,
-) -> Result<Vec<InboxItem>, SubscriptionError> {
-    let items = sqlx::query_as(
-        "SELECT i.id, t.feed_id, i.url, i.title, i.body_clean AS body, t.duplicate_of,
-                t.state, t.priority, t.score, i.published_at, t.delivered_at,
-                CASE WHEN t.own_model THEN o.tier ELSE c.tier END AS tier,
-                CASE WHEN t.own_model THEN o.summary ELSE c.summary END AS summary,
-                CASE WHEN t.own_model THEN o.entities ELSE c.entities END AS entities
-         FROM app.tenant_items t JOIN app.items i ON i.id = t.item_id
-         LEFT JOIN app.classifications c ON c.item_id = t.item_id
-         LEFT JOIN app.tenant_classifications o ON o.item_id = t.item_id AND o.tenant_id = t.tenant_id
-         WHERE $2::smallint IS NULL OR t.priority = $2
-         ORDER BY t.delivered_at DESC, i.published_at DESC NULLS LAST, i.id LIMIT $1",
-    )
-    .bind(INBOX_PAGE)
-    .bind(priority)
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(items)
 }

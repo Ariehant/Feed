@@ -10,8 +10,9 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Tables that may exist without a tenant, each for a stated reason.
-const NOT_TENANT_DATA: [&str; 1] = [
-    "app.throttle", // consulted before the tenant is known; holds only hashes
+const NOT_TENANT_DATA: [&str; 2] = [
+    "app.search_queue", // ids of pool items, without saying who has them
+    "app.throttle",     // consulted before the tenant is known; holds only hashes
 ];
 /// The shared pool holds public data once for all tenants. Those who may see it
 /// is the subject of `the_pool_is_visible_only_through_own_rows`.
@@ -96,6 +97,8 @@ async fn seed(db: &mut PgConnection) -> Uuid {
          SELECT $1, app.today(), 1 WHERE $2::uuid IS NOT NULL",
         "INSERT INTO app.model_settings (tenant_id, endpoint, model, api_key)
          VALUES ($1, 'https://example.com/', 'm', uuid_send($2))",
+        "INSERT INTO app.invitations (id, tenant_id, email, token_hash, expires_at)
+         VALUES ($2, $1, 'invited@example.com', uuid_send($2), now() + interval '1 day')",
         "INSERT INTO app.policies (tenant_id, keywords)
          SELECT $1, '{x}' WHERE $2::uuid IS NOT NULL",
     ] {
@@ -302,6 +305,16 @@ async fn the_pool_is_visible_only_through_own_rows() {
          SELECT count(*) FROM w",
         "WITH w AS (UPDATE app.tenant_items SET priority = 1 WHERE tenant_id = $1 RETURNING 1)
          SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.tenant_items SET state = 'classified' WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.users SET role = 'superadmin' WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (INSERT INTO app.users (id, tenant_id, email, role)
+                    VALUES (gen_random_uuid(), $1, 'x@example.com', 'member') RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (DELETE FROM app.tenants WHERE id = $1 RETURNING 1) SELECT count(*) FROM w",
+        "SELECT count(*) FROM app.search_queue WHERE $1::uuid IS NOT NULL",
+        "SELECT count(app.queue_all_for_search()) WHERE $1::uuid IS NOT NULL",
         "WITH w AS (UPDATE app.model_usage SET calls = 0 WHERE tenant_id = $1 RETURNING 1)
          SELECT count(*) FROM w",
         "SELECT count(api_key) FROM app.model_settings WHERE tenant_id = $1",
@@ -347,7 +360,7 @@ async fn rows_cannot_be_written_into_another_tenant() {
 async fn expiry_deletes_only_what_has_expired() {
     let mut db = connect("postgres").await;
     let (live, expired) = (seed(&mut db).await, seed(&mut db).await);
-    for table in ["app.sessions", "app.auth_tokens"] {
+    for table in ["app.sessions", "app.auth_tokens", "app.invitations"] {
         let sql = format!(
             "UPDATE {table} SET expires_at = now() - interval '1 second' WHERE tenant_id = $1"
         );
@@ -361,7 +374,7 @@ async fn expiry_deletes_only_what_has_expired() {
         .execute(&pool("feed_worker").await)
         .await
         .unwrap();
-    for table in ["app.sessions", "app.auth_tokens"] {
+    for table in ["app.sessions", "app.auth_tokens", "app.invitations"] {
         let sql = format!("SELECT count(*) FROM {table} WHERE tenant_id = $1");
         assert_eq!(
             attempt(&mut db, sql.clone(), live).await,
