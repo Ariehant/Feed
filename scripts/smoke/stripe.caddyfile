@@ -1,0 +1,42 @@
+# Plays Stripe: has two products, and says that whoever has a file in /state is
+# subscribed to Team.
+{
+	admin off
+	persist_config off
+	auto_https off
+}
+:8000 {
+	log
+	header Content-Type application/json
+	@pro {
+		path /v1/prices
+		query product=prod_pro
+	}
+	respond @pro `{"data": [{"id": "price_pro", "product": "prod_pro", "currency": "eur", "unit_amount": 900, "tax_behavior": "exclusive", "recurring": {"interval": "month", "interval_count": 1, "usage_type": "licensed"}}]}`
+	@team {
+		path /v1/prices
+		query product=prod_team
+	}
+	respond @team `{"data": [{"id": "price_team", "product": "prod_team", "currency": "eur", "unit_amount": 49900, "tax_behavior": "exclusive", "recurring": {"interval": "year", "interval_count": 1, "usage_type": "licensed"}}]}`
+
+	@subscribed {
+		path /v1/subscriptions
+		file {
+			root /state
+			try_files /{query.customer}
+		}
+	}
+	respond @subscribed `{"data": [{"id": "sub_smoke", "status": "active", "cancel_at": null, "cancel_at_period_end": false, "items": {"data": [{"current_period_end": 4102444800, "price": {"id": "price_team", "product": "prod_team", "currency": "eur"}}]}}]}`
+	respond /v1/subscriptions `{"data": []}`
+
+	respond /v1/customers `{"id": "cus_{http.request.uuid}"}`
+	respond /v1/customers/* `{"id": "cus_known"}`
+	@order {
+		method POST
+		path /v1/checkout/sessions
+	}
+	respond @order `{"id": "cs_smoke", "url": "{$FEED_PUBLIC_URL}/app/billing?ordered"}`
+	respond /v1/checkout/sessions `{"data": []}`
+	respond /v1/billing_portal/sessions `{"id": "bps_smoke", "url": "{$FEED_PUBLIC_URL}/app/billing?changed"}`
+	respond 404
+}

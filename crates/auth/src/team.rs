@@ -25,6 +25,8 @@ pub struct Member {
     pub email: String,
     pub role: Role,
     pub totp_enabled: bool,
+    /// See [`Session::seated`].
+    pub seated: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
 }
@@ -44,9 +46,12 @@ impl Auth {
         let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
         let seats = seats(&mut tx).await?;
         let members = sqlx::query_as(
-            "SELECT id, email, role, totp_secret IS NOT NULL AS totp_enabled, created_at
+            "SELECT id, email, role, totp_secret IS NOT NULL AS totp_enabled, created_at,
+                    row_number() OVER (ORDER BY role = 'member', created_at, id) <= $1
+                        OR role <> 'member' AS seated
              FROM app.users ORDER BY created_at, id",
         )
+        .bind(seats)
         .fetch_all(&mut *tx)
         .await?;
         let invitations = sqlx::query_as(

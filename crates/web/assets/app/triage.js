@@ -9,6 +9,9 @@ import { ago, button, copy, h, number, replace, toast, webUrl } from "./dom.js";
 
 const PAGE = 50;
 const REFRESH = 30_000;
+/** Whether nothing can be changed, so that reading does not even try to. */
+let frozen = false;
+export const freeze = (on) => { frozen = on; };
 /** While there is something to wait for. */
 const REFRESH_SOON = 3_000;
 
@@ -237,7 +240,7 @@ class List {
   open(item) {
     if (item.id !== this.selected) this.select(item);
     this.node.classList.add("reading");
-    if (item.status === "unread") this.change(item, { status: "read" });
+    this.markRead(item);
     this.pane.querySelector("h2")?.focus({ preventScroll: true });
   }
 
@@ -407,7 +410,7 @@ class List {
   }
 
   markRead(item) {
-    if (item.status === "unread") this.change(item, { status: "read" });
+    if (item.status === "unread" && !frozen) this.change(item, { status: "read" });
   }
 
   undo() {

@@ -36,6 +36,8 @@ static ASSETS: &[Asset] = assets![
     "/robots.txt", TEXT, "site/robots.txt";
     "/favicon.svg", SVG, "site/favicon.svg";
     "/assets/site.css", CSS, "site/site.css";
+    "/assets/pricing.js", JS, "site/pricing.js";
+    "/assets/prices.js", JS, "site/prices.js";
     "/assets/app.css", CSS, "app/app.css";
     "/assets/main.js", JS, "app/main.js";
     "/assets/api.js", JS, "app/api.js";

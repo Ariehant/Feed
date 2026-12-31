@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
     AppState, cookies,
     error::ApiError,
-    extract::{AnySession, Authenticated, ClientInfo, SignedInSession},
+    extract::{Account, AnySession, ClientInfo, SignedInSession},
 };
 
 type AppStateRef = State<Arc<AppState>>;
@@ -94,6 +94,8 @@ struct Me {
     role: Role,
     totp_enabled: bool,
     totp_enrolment_required: bool,
+    /// Without a seat, only the account itself can be managed.
+    seated: bool,
 }
 
 /// The secret again as a QR code, for the phone's camera.
@@ -227,20 +229,21 @@ async fn me(SignedInSession(session): SignedInSession) -> Json<Me> {
         totp_enrolment_required: session.must_enrol_totp(),
         email: session.email,
         role: session.role,
+        seated: session.seated,
         totp_enabled: session.totp_enabled,
     })
 }
 
 async fn sessions(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Account(session): Account,
 ) -> Result<Json<Vec<SessionInfo>>, ApiError> {
     Ok(Json(state.auth.sessions(&session).await?))
 }
 
 async fn revoke(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Account(session): Account,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     if state.auth.revoke_session(&session, id).await? {
@@ -252,7 +255,7 @@ async fn revoke(
 
 async fn revoke_all(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Account(session): Account,
     jar: CookieJar,
 ) -> Result<(CookieJar, StatusCode), ApiError> {
     state.auth.revoke_all_sessions(&session).await?;
@@ -301,7 +304,7 @@ async fn totp_enable(
 
 async fn totp_disable(
     State(state): AppStateRef,
-    Authenticated(session): Authenticated,
+    Account(session): Account,
     jar: CookieJar,
     Json(body): Json<CodeBody>,
 ) -> Result<(CookieJar, StatusCode), ApiError> {

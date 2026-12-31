@@ -80,10 +80,10 @@ impl FromRequestParts<Arc<AppState>> for SignedInSession {
     }
 }
 
-/// A user with full access. The default choice for new endpoints.
-pub struct Authenticated(pub Session);
+/// A user who manages their own account, which does not depend on the plan.
+pub struct Account(pub Session);
 
-impl FromRequestParts<Arc<AppState>> for Authenticated {
+impl FromRequestParts<Arc<AppState>> for Account {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -93,6 +93,47 @@ impl FromRequestParts<Arc<AppState>> for Authenticated {
         let SignedInSession(session) = SignedInSession::from_request_parts(parts, state).await?;
         if session.must_enrol_totp() {
             return Err(ApiError::TotpRequired);
+        }
+        Ok(Self(session))
+    }
+}
+
+/// Whoever orders and pays, which must be possible above all when a payment is
+/// overdue.
+pub struct Payer(pub Session);
+
+impl FromRequestParts<Arc<AppState>> for Payer {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let Account(session) = Account::from_request_parts(parts, state).await?;
+        if !session.manages() {
+            return Err(AuthError::Forbidden.into());
+        }
+        Ok(Self(session))
+    }
+}
+
+/// A user with full access, as far as the plan and its payment go. The default
+/// choice for new endpoints: it refuses every change while a payment is overdue.
+pub struct Authenticated(pub Session);
+
+impl FromRequestParts<Arc<AppState>> for Authenticated {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<AppState>,
+    ) -> Result<Self, ApiError> {
+        let Account(session) = Account::from_request_parts(parts, state).await?;
+        if !session.seated {
+            return Err(ApiError::Unseated);
+        }
+        if session.read_only && !parts.method.is_safe() {
+            return Err(ApiError::ReadOnly);
         }
         Ok(Self(session))
     }

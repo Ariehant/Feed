@@ -10,7 +10,8 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Tables that may exist without a tenant, each for a stated reason.
-const NOT_TENANT_DATA: [&str; 2] = [
+const NOT_TENANT_DATA: [&str; 3] = [
+    "app.plans",        // the same for everybody, and nobody can change it
     "app.search_queue", // ids of pool items, without saying who has them
     "app.throttle",     // consulted before the tenant is known; holds only hashes
 ];
@@ -102,6 +103,9 @@ async fn seed(db: &mut PgConnection) -> Uuid {
          VALUES ($1, 'https://example.com/', 'm', uuid_send($2))",
         "INSERT INTO app.invitations (id, tenant_id, email, token_hash, expires_at)
          VALUES ($2, $1, 'invited@example.com', uuid_send($2), now() + interval '1 day')",
+        "INSERT INTO app.item_usage (tenant_id, day, feed_id, items, left_out)
+         VALUES ($1, app.today(), $2, 1, 1)",
+        "INSERT INTO app.billing (tenant_id, subscription_id) VALUES ($1, $2::uuid::text)",
         "INSERT INTO app.policies (tenant_id, keywords)
          SELECT $1, '{x}' WHERE $2::uuid IS NOT NULL",
     ] {
@@ -331,6 +335,23 @@ async fn the_pool_is_visible_only_through_own_rows() {
         "SELECT count(app.release_classifications($1))",
         "SELECT count(app.deliver($1, '{}', $1, 1))",
         "SELECT count(app.deliver_to(ARRAY[$1], $1, '{}'))",
+        "WITH w AS (UPDATE app.tenants SET plan = 'team' WHERE id = $1 RETURNING 1) SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.tenants SET status = 'active' WHERE id = $1 RETURNING 1) SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.tenants SET stripe_customer_id = 'x' WHERE id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.plans SET sources = 9 WHERE $1::uuid IS NOT NULL RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.billing SET unpaid_since = NULL WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.item_usage SET items = 0 WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.subscriptions SET suspended = false WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "SELECT count(app.limit_sources($1))",
+        "SELECT count(app.update_status($1))",
+        "SELECT count(app.expire_items(1)) WHERE $1::uuid IS NOT NULL",
+        "SELECT count(*) FROM app.claim_billing(1, $1, '1 minute')",
+        "SELECT count(app.apply_billing($1, $1, 'team', 'x', false, NULL, NULL, false))",
     ] {
         let mut tx = TenantTx::begin(&web, a).await.unwrap();
         assert_eq!(

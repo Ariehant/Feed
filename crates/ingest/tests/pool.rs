@@ -13,7 +13,7 @@ use std::{
 use feed_db::{TenantTx, keystore};
 use feed_fetch::Fetcher;
 use feed_ingest::{
-    Ingest, Queue, Store,
+    Ingest, IngestError, Queue, Store,
     inbox::{self, Filter, Item},
     subscriptions::{self, Changes, Subscription},
     webhook,
@@ -166,6 +166,12 @@ impl World {
         }
     }
 
+    async fn tenant_on(&self, plan: &str) -> Tenant {
+        let tenant = self.tenant().await;
+        tenant.change("plan", plan).await;
+        tenant
+    }
+
     /// Makes every feed due and polls until none is.
     async fn poll_all(&self) {
         execute("UPDATE app.feeds SET next_fetch_at = now()").await;
@@ -218,6 +224,26 @@ struct Tenant {
 impl Tenant {
     async fn begin(&self) -> TenantTx {
         TenantTx::begin(&self.web, self.id).await.unwrap()
+    }
+
+    /// Sets the plan or the status.
+    async fn change(&self, column: &str, value: &str) {
+        let sql = format!("UPDATE app.tenants SET {column} = '{value}' WHERE id = $1");
+        sqlx::query(AssertSqlSafe(sql))
+            .bind(self.id)
+            .execute(&mut connect("postgres").await)
+            .await
+            .unwrap();
+    }
+
+    async fn left_out(&self) -> i64 {
+        sqlx::query_scalar(
+            "SELECT coalesce(sum(left_out), 0) FROM app.item_usage WHERE tenant_id = $1",
+        )
+        .bind(self.id)
+        .fetch_one(&mut connect("postgres").await)
+        .await
+        .unwrap()
     }
 
     async fn subscribe(&self, url: &str) -> Uuid {
@@ -410,7 +436,7 @@ async fn health_follows_failures_and_recovery() {
 #[ignore = "needs scripts/test-db.sh"]
 async fn at_most_two_polls_per_host_across_workers() {
     let world = World::new().await;
-    let tenant = world.tenant().await;
+    let tenant = world.tenant_on("pro").await;
     for n in 0..5 {
         tenant.subscribe(&format!("http://busy.test/{n}")).await;
     }
@@ -612,7 +638,7 @@ async fn every_subscriber_is_reached_through_the_queue() {
 async fn a_first_poll_keeps_the_newest_and_later_bursts_lose_nothing() {
     let world = World::new().await;
     world.publish("many.test/", many(120));
-    let tenant = world.tenant().await;
+    let tenant = world.tenant_on("team").await;
     tenant.subscribe("http://many.test/").await;
     world.poll_due().await;
     assert_eq!(tenant.delivered().await, 50);
@@ -709,6 +735,125 @@ async fn pushed_documents_need_a_signature_and_are_sealed_in_the_queue() {
     subscriptions::remove(&mut tx, feed).await.unwrap();
     tx.commit().await.unwrap();
     assert!(!push(feed, &good, &body).await);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_days_limit_holds_for_each_tenant_and_says_what_is_missing() {
+    let world = World::new().await;
+    world.publish("many.test/", many(80));
+    let (free, team) = (world.tenant().await, world.tenant_on("team").await);
+    for tenant in [&free, &team] {
+        tenant.subscribe("http://many.test/").await;
+    }
+    world.poll_due().await;
+    // The first 50 are on top of the limit.
+    world.publish("many.test/", many(80 + 45));
+    world.poll_all().await;
+    assert_eq!((free.delivered().await, free.left_out().await), (95, 0));
+    world.publish("many.test/", many(125 + 20));
+    world.poll_all().await;
+    assert_eq!((free.delivered().await, free.left_out().await), (100, 15));
+    world.publish("many.test/", many(145 + 7));
+    world.poll_all().await;
+    assert_eq!((free.delivered().await, free.left_out().await), (100, 22));
+    assert_eq!(
+        (team.delivered().await, team.left_out().await),
+        (50 + 72, 0)
+    );
+
+    // Trying out another source is still possible.
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a"), ("2", "/2", "b")]));
+    let feed = free.subscribe("http://blog.test/feed").await;
+    world.poll_due().await;
+    assert_eq!((free.delivered().await, free.left_out().await), (102, 22));
+    // What a tenant has already is not left out.
+    let ids: Vec<Uuid> = free.inbox().await.iter().map(|item| item.id).collect();
+    sqlx::query("SELECT app.deliver($1, $2, '00000000-0000-0000-0000-000000000000', 10)")
+        .bind(feed)
+        .bind(&ids)
+        .execute(&pool("feed_worker").await)
+        .await
+        .unwrap();
+    assert_eq!((free.delivered().await, free.left_out().await), (102, 22));
+
+    execute("UPDATE app.item_usage SET day = day - 1").await;
+    world.publish("many.test/", many(152 + 8));
+    world.poll_all().await;
+    assert_eq!((free.delivered().await, free.left_out().await), (110, 22));
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn nothing_arrives_from_suspended_sources() {
+    let world = World::new().await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a")]));
+    let (late, paying) = (world.tenant_on("pro").await, world.tenant().await);
+    late.subscribe("http://blog.test/feed").await;
+    let mut tx = late.begin().await;
+    let (hook, secret) = subscriptions::add_webhook(&mut tx, &key_ring(), "CI")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    late.change("status", "read_only").await;
+    world.poll_due().await;
+    assert_eq!(late.delivered().await, 1);
+
+    late.change("status", "paused").await;
+    world.publish("blog.test/feed", rss(&[("1", "/1", "a"), ("2", "/2", "b")]));
+    let before = world.requests();
+    world.poll_all().await;
+    assert_eq!(world.requests(), before, "nobody is waiting for this feed");
+    paying.subscribe("http://blog.test/feed").await;
+    world.poll_all().await;
+    assert_eq!((late.delivered().await, paying.delivered().await), (1, 2));
+
+    let body = rss(&[("1", "https://ci.test/1", "x")]);
+    let mut mac =
+        <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_str().as_bytes())
+            .unwrap();
+    hmac::Mac::update(&mut mac, body.as_bytes());
+    let tag = hmac::Mac::finalize(mac).into_bytes();
+    let tag = format!("sha256={}", data_encoding::HEXLOWER.encode(&tag));
+    let push = async || webhook::accept(&world.web, &key_ring(), hook, &tag, body.as_bytes()).await;
+    assert!(matches!(push().await, Err(IngestError::Suspended)));
+    late.change("status", "active").await;
+    assert!(push().await.unwrap());
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn items_leave_the_inbox_when_the_plan_no_longer_keeps_them() {
+    let world = World::new().await;
+    world.publish("many.test/", many(30));
+    let (free, pro) = (world.tenant().await, world.tenant_on("pro").await);
+    for tenant in [&free, &pro] {
+        tenant.subscribe("http://many.test/").await;
+    }
+    world.poll_due().await;
+    let worker = pool("feed_worker").await;
+    let expire = async |most: i32| -> i32 {
+        sqlx::query_scalar("SELECT app.expire_items($1)")
+            .bind(most)
+            .fetch_one(&worker)
+            .await
+            .unwrap()
+    };
+    execute("UPDATE app.tenant_items SET delivered_at = now() - interval '29 days'").await;
+    assert_eq!(expire(100).await, 0);
+    execute("UPDATE app.tenant_items SET delivered_at = now() - interval '31 days'").await;
+    assert_eq!(
+        (expire(20).await, expire(20).await, expire(20).await),
+        (20, 10, 0)
+    );
+    assert_eq!((free.delivered().await, pro.delivered().await), (0, 30));
+    assert_eq!(count("app.items").await, 30, "the pool is for everybody");
+
+    // Whoever changes to a smaller plan has time to think again.
+    pro.change("plan", "free").await;
+    assert_eq!(expire(100).await, 0);
+    execute("UPDATE app.tenants SET items_kept_until = now() - interval '1 second' WHERE items_kept_until IS NOT NULL").await;
+    assert_eq!(expire(100).await, 30);
 }
 
 #[tokio::test]

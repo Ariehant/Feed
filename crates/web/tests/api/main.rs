@@ -3,6 +3,7 @@
 //! `scripts/test-db.sh`.
 #![allow(clippy::unwrap_used, reason = "integration test")]
 
+mod billing;
 mod feeds;
 mod settings;
 mod site;
@@ -29,6 +30,7 @@ use feed_auth::{
     password::BreachList,
     totp,
 };
+use feed_billing::Shop;
 use feed_common::config::Env;
 use feed_mail::Email;
 use feed_search::Search;
@@ -92,6 +94,8 @@ async fn mock_server() -> String {
 
 struct Server {
     app: Router,
+    /// The other end of `AppState::shop`.
+    stripe: billing::FakeStripe,
 }
 
 impl Server {
@@ -101,6 +105,8 @@ impl Server {
 
     async fn with_search(search: &Env) -> Self {
         let mock = mock_server().await;
+        let stripe = billing::FakeStripe::start().await;
+        let public_url = "https://feed.test".parse().unwrap();
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let provider = |kind, profile_path: &str| Provider {
             kind,
@@ -126,8 +132,10 @@ impl Server {
             pool: pool("feed_web").await,
             ring: key_ring(),
             search: Search::from_env(search).unwrap(),
+            shop: Shop::from_env(&stripe.env(), &public_url).unwrap(),
         };
         Self {
+            stripe,
             app: feed_web::app(feed_web::api(Arc::new(state)).merge(feed_web::site())),
         }
     }

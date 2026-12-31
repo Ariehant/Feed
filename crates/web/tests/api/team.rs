@@ -228,3 +228,44 @@ async fn an_address_with_an_account_cannot_join_but_an_unconfirmed_one_can() {
         .expect(StatusCode::OK);
     assert_eq!(browser.get("/me").await.body["role"], "member");
 }
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn who_joined_last_loses_the_seat_but_not_the_account() {
+    let server = Server::start().await;
+    let (mut owner, owner_email) = owner(&server).await;
+    let (mut first, first_email) = member(&server, &mut owner).await;
+    let (mut second, second_email) = member(&server, &mut owner).await;
+    // No plan has two seats, so one of three is missing after this.
+    let shrink = "UPDATE app.tenants SET plan = 'pro' WHERE id = (SELECT tenant_id FROM app.users WHERE email = $1)";
+    execute(shrink, &owner_email).await;
+    // Even if the owner's account is the newest.
+    let late = "UPDATE app.users SET created_at = now() WHERE email = $1";
+    execute(late, &owner_email).await;
+    let team = owner.get("/api/team").await.expect(StatusCode::OK).body;
+    for member in team["members"].as_array().unwrap() {
+        assert_eq!(member["seated"], member["email"] == *owner_email);
+    }
+    for browser in [&mut first, &mut second] {
+        for path in [
+            "/api/items",
+            "/api/feeds",
+            "/api/overview",
+            "/api/search?q=x",
+        ] {
+            let refused = browser.get(path).await;
+            refused.expect_error(StatusCode::FORBIDDEN, "unseated");
+        }
+        let me = browser.get("/me").await.expect(StatusCode::OK).body;
+        assert_eq!(me["seated"], false);
+        browser.get("/sessions").await.expect(StatusCode::OK);
+    }
+    execute(TEAM, &owner_email).await;
+    first.get("/api/items").await.expect(StatusCode::OK);
+    second
+        .login(&second_email, PASSWORD)
+        .await
+        .expect(StatusCode::OK);
+    second.get("/api/items").await.expect(StatusCode::OK);
+    assert_eq!(first.get("/me").await.body["email"], first_email);
+}

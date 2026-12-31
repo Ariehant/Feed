@@ -6,6 +6,7 @@ use feed_auth::{
     oauth::{Provider, ProviderKind},
     password::BreachList,
 };
+use feed_billing::Shop;
 use feed_common::{
     config::{ConfigError, Env},
     health, shutdown, telemetry,
@@ -33,6 +34,10 @@ async fn main() -> anyhow::Result<()> {
         "FEED_PUBLIC_URL must be https"
     );
     let ring = Arc::new(KeyRing::parse(&env.secret("FEED_KEK")?).context("FEED_KEK_FILE")?);
+    let billing = Shop::from_env(&env, &public_url)?;
+    if billing.is_none() {
+        tracing::warn!("FEED_STRIPE_KEY_FILE is empty, so paid plans cannot be ordered");
+    }
     let pool = DbConfig::from_env(&env)?.lazy_pool();
     let http = reqwest::Client::builder()
         .user_agent("feed")
@@ -52,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
         pool: pool.clone(),
         ring,
         search: Search::from_env(&env)?,
+        shop: billing,
     };
 
     let checked = pool.clone();

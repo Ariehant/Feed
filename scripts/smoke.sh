@@ -9,6 +9,7 @@ base="https://localhost:$FEED_HTTPS_PORT"
 export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
 export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
 export FEED_MODEL_ENDPOINT=http://model:8000/v1 FEED_MODEL_NAME=smoke-model FEED_MODEL_CONTEXT_TOKENS=8192
+export FEED_STRIPE_PRODUCT_PRO=prod_pro FEED_STRIPE_PRODUCT_TEAM=prod_team
 files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
 
@@ -37,9 +38,9 @@ wait_for_status() {
 # Prints the name of the first secret that occurs in a file.
 find_secret() {
     local name
-    for name in secrets/db_* secrets/kek secrets/s3_secret_access_key secrets/search_master_key secrets/search_key; do
+    for name in "$FEED_SECRETS_DIR"/{db_*,kek,s3_secret_access_key,search_master_key,search_key,stripe_*}; do
         if grep --quiet --fixed-strings -- "$(cut -d: -f2 "$name")" "$1"; then
-            echo "$name"
+            basename "$name"
             return 0
         fi
     done
@@ -70,9 +71,17 @@ mailed_token() {
 }
 
 scripts/dev-secrets.sh
+# A copy, because some are changed below, and nobody's real Stripe key is used.
+export FEED_SECRETS_DIR=$work/secrets
+mkdir -m 0700 "$FEED_SECRETS_DIR"
+cp secrets/* "$FEED_SECRETS_DIR/"
+chmod u+w "$FEED_SECRETS_DIR"/*
+for name in stripe_key stripe_read_key stripe_webhook_secret; do
+    openssl rand -hex 32 >"$FEED_SECRETS_DIR/$name"
+done
 down
 compose --profile admin build
-compose up --detach --wait web worker search caddy mail objects feeds model
+compose up --detach --wait web worker search caddy mail objects feeds model stripe
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -171,9 +180,28 @@ pass "a signed webhook document is delivered"
 wait_for "the item is not found by search" "/api/search?q=smoke%20advisory" 'any(.[]; .title == "Smoke advisory")'
 pass "search finds the item"
 
+price=$(api GET /api/prices | jq --raw-output '.[] | select(.plan == "team") | .price')
+[[ $(api POST /api/billing/checkout "{\"price\": \"$price\"}" | jq --raw-output .url) == "$base/app/billing?ordered" ]] ||
+    fail "ordering does not lead to the payment page"
+customer=$(compose exec -T postgres psql --username postgres --dbname feed --tuples-only --no-align --command \
+    "SELECT stripe_customer_id FROM app.tenants WHERE id = (SELECT tenant_id FROM app.users WHERE email = '$email')")
+[[ $(api GET /api/plan | jq --raw-output .name) == free ]] || fail "a plan was given away"
+compose exec -T stripe touch "/state/$customer"
+event="{\"data\": {\"object\": {\"object\": \"subscription\", \"customer\": \"$customer\"}}}"
+# stripe_event <key>: sends the event signed with the key and prints the status.
+stripe_event() {
+    local now tag
+    now=$(date +%s)
+    tag=$(printf '%s.%s' "$now" "$event" | openssl dgst -sha256 -hmac "$1" | sed 's/.* //')
+    curl --noproxy '*' --silent --max-time 20 --cacert "$work/ca.crt" --output /dev/null --write-out '%{http_code}' \
+        --data-binary "$event" --header "stripe-signature: t=$now,v1=$tag" "$base/api/stripe/events"
+}
+[[ $(stripe_event wrong) == 401 ]] || fail "a forged message about a payment was accepted"
+[[ $(stripe_event "$(<"$FEED_SECRETS_DIR/stripe_webhook_secret")") == 204 ]] || fail "a message from Stripe was refused"
+wait_for "the plan did not follow the payment" /api/plan '.name == "team" and .payment.subscribed and .limits.seats == 10'
+pass "an order leads to the paid plan, a forged message does not"
+
 # The app itself, in a browser that trusts exactly this server's key.
-compose exec -T postgres psql --username postgres --dbname feed --quiet --command \
-    "UPDATE app.tenants SET plan = 'team' WHERE id = (SELECT tenant_id FROM app.users WHERE email = '$email')"
 npm --prefix scripts/e2e ci --ignore-scripts --no-audit --no-fund --silent
 spki=$(tls -tls1_2 | openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
 E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAIL=$email E2E_PASSWORD=$password \
@@ -182,14 +210,12 @@ E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAI
 pass "the app works in a browser: $(sed -n 's/^ℹ pass //p' "$work/e2e") tests"
 
 # Rotate the master key: add a new one, re-wrap, then drop the old one.
-mkdir -m 0700 "$work/secrets"
-cp secrets/* "$work/secrets/"
-chmod u+w "$work/secrets/kek"
 new_key="new:$(openssl rand -base64 32)"
-printf '%s\n%s\n' "$new_key" "$(<secrets/kek)" >"$work/secrets/kek"
-FEED_SECRETS_DIR=$work/secrets compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewrap")"
-printf '%s\n' "$new_key" >"$work/secrets/kek"
-FEED_SECRETS_DIR=$work/secrets compose up --detach --wait --force-recreate web worker 2>/dev/null
+old_key=$(<"$FEED_SECRETS_DIR/kek")
+printf '%s\n%s\n' "$new_key" "$old_key" >"$FEED_SECRETS_DIR/kek"
+compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewrap")"
+printf '%s\n' "$new_key" >"$FEED_SECRETS_DIR/kek"
+compose up --detach --wait --force-recreate web worker 2>/dev/null
 wait_for_status 200
 api POST /password/forgot "{\"email\": \"$email\"}"
 token=$(mailed_token "Reset your password")
@@ -206,7 +232,7 @@ pass "a new superadmin must enrol a second factor"
 
 compose logs >"$work/logs" 2>&1
 if leak=$(find_secret "$work/logs"); then fail "$leak is in the logs"; fi
-if grep --quiet --fixed-strings -e "$token" -e "$password" -e "$email" "$work/logs"; then
+if grep --quiet --fixed-strings -e "$old_key" -e "$token" -e "$password" -e "$email" "$work/logs"; then
     fail "a token, password or address is in the logs"
 fi
 pass "no credentials or addresses in logs"

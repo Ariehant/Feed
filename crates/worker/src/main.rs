@@ -1,6 +1,7 @@
 //! Background worker: polls feeds, delivers items, processes webhooks, classifies
-//! and scores items, keeps the search index up to date, sends queued email and deletes expired rows. It serves
-//! `/healthz` on its loopback interface only.
+//! and scores items, keeps the search index up to date, follows subscriptions to
+//! paid plans, sends queued email and deletes expired rows. It serves `/healthz`
+//! on its loopback interface only.
 
 use std::{
     net::SocketAddr,
@@ -10,6 +11,7 @@ use std::{
 };
 
 use anyhow::Context;
+use feed_billing::Sync;
 use feed_classify::{Classifier, Model, Work};
 use feed_common::{config::Env, health, shutdown, telemetry};
 use feed_crypto::KeyRing;
@@ -34,6 +36,8 @@ const DEFAULT_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 /// Calls to tenants' own models at the same time.
 const OWN_CONCURRENCY: usize = 8;
 const PURGE_EVERY: Duration = Duration::from_mins(15);
+/// Items deleted in one go, so that no transaction takes long.
+const EXPIRE_BATCH: i32 = 2000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -53,6 +57,7 @@ async fn main() -> anyhow::Result<()> {
     let sender = Sender::new(pool.clone(), ring.clone(), smtp_config(&env)?)?;
     let ingest = Arc::new(ingest(&env, pool.clone(), ring.clone())?);
     let indexer = Arc::new(Indexer::from_env(&env, pool.clone())?);
+    let billing = Sync::from_env(&env, pool.clone())?;
     let model = Model::from_env(&env)?;
     if model.is_none() {
         tracing::warn!(
@@ -86,6 +91,9 @@ async fn main() -> anyhow::Result<()> {
     }
     jobs.spawn(indexer.run(stopping.clone()));
     jobs.spawn(purge_expired(pool.clone(), stopping.clone()));
+    if let Some(billing) = billing {
+        jobs.spawn(billing.run(stopping.clone()));
+    }
     if may_crawl {
         jobs.spawn(ingest.run_polls(stopping));
     } else {
@@ -163,13 +171,30 @@ async fn send_mail(sender: Sender, mut stopping: watch::Receiver<bool>) {
     }
 }
 
+/// What only the passing of time brings about.
 async fn purge_expired(pool: PgPool, mut stopping: watch::Receiver<bool>) {
     while !*stopping.borrow() {
-        if let Err(error) = sqlx::query("SELECT app.purge_expired()")
-            .execute(&pool)
-            .await
-        {
-            tracing::error!(%error, "purging expired rows failed");
+        for sql in [
+            "SELECT app.purge_expired()",
+            "SELECT app.update_status(NULL)",
+        ] {
+            if let Err(error) = sqlx::query(sql).execute(&pool).await {
+                tracing::error!(%error, sql, "a periodic task failed");
+            }
+        }
+        while !*stopping.borrow() {
+            let expired: Result<i32, _> = sqlx::query_scalar("SELECT app.expire_items($1)")
+                .bind(EXPIRE_BATCH)
+                .fetch_one(&pool)
+                .await;
+            match expired {
+                Ok(EXPIRE_BATCH) => {}
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::error!(%error, "deleting old items failed");
+                    break;
+                }
+            }
         }
         tokio::select! {
             () = sleep(PURGE_EVERY) => {}

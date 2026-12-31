@@ -58,6 +58,12 @@ struct Overview {
     p1_last_day: i64,
     /// There are so many that the policy should be narrower.
     too_many_p1: bool,
+    /// `active`, `grace`, `read_only` or `paused`.
+    status: String,
+    /// Sources that do not run, because the plan has no room for them.
+    sources_suspended: usize,
+    /// Items that did not arrive today, because the plan's limit was reached.
+    items_left_out_today: i64,
 }
 
 #[derive(Serialize)]
@@ -120,12 +126,19 @@ async fn overview(
     let mut tx = begin(&state, session.tenant_id).await?;
     let policy = settings::policy(&mut tx).await?;
     let feeds = subscriptions::list(&mut tx).await?;
+    let (status, items_left_out_today) = sqlx::query_as(
+        "SELECT status, (SELECT coalesce(sum(left_out), 0) FROM app.item_usage WHERE day = app.today())
+         FROM app.tenants",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     Ok(Json(Overview {
         unread: inbox::unread(&mut tx).await?,
         newest: inbox::newest(&mut tx).await?,
+        sources_suspended: feeds.iter().filter(|feed| feed.suspended).count(),
         down: feeds
             .into_iter()
-            .filter(|feed| feed.enabled && feed.health == "down")
+            .filter(|feed| feed.enabled && !feed.suspended && feed.health == "down")
             .map(|feed| Down {
                 id: feed.id,
                 name: feed.title.unwrap_or(feed.url),
@@ -133,5 +146,7 @@ async fn overview(
             .collect(),
         p1_last_day: policy.p1_last_day,
         too_many_p1: policy.too_many_p1,
+        status,
+        items_left_out_today,
     }))
 }

@@ -1,13 +1,13 @@
 //! The HTTP application.
 
 mod api;
+mod billing;
 mod cookies;
 mod csrf;
 mod error;
 mod extract;
 mod feeds;
 mod items;
-mod plan;
 mod settings;
 mod site;
 mod team;
@@ -22,6 +22,7 @@ use axum::{
     response::Response,
 };
 use feed_auth::{Auth, oauth::Provider};
+use feed_billing::Shop;
 use feed_crypto::KeyRing;
 use feed_search::Search;
 use sqlx::PgPool;
@@ -59,6 +60,8 @@ pub struct AppState {
     pub pool: PgPool,
     pub ring: Arc<KeyRing>,
     pub search: Search,
+    /// Missing if no payment provider is set up.
+    pub shop: Option<Shop>,
 }
 
 /// The JSON API.
@@ -67,7 +70,7 @@ pub fn api(state: Arc<AppState>) -> Router {
         .nest("/api/auth", api::router(state.clone()))
         .merge(feeds::router(state.clone()))
         .merge(items::router(state.clone()))
-        .merge(plan::router(state.clone()))
+        .merge(billing::router(state.clone()))
         .merge(team::router(state.clone()))
         .merge(settings::router(state))
 }

@@ -2,23 +2,23 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M4** (accounts, tenancy, encryption, fetch pool, classification, UI).
-People can sign up, subscribe to feeds and work through what arrives, sorted into
-four priorities, alone or as a team. Billing, onboarding and push come later:
-until then, plan limits on sources, items and retention are shown but not
-enforced.
+Status: **M5** (accounts, tenancy, encryption, fetch pool, classification, UI,
+billing). People can sign up, subscribe to feeds and work through what arrives,
+sorted into four priorities, alone or as a team, and order a bigger plan.
+Onboarding and push come later.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `crates/web` | HTTP application, and the pages in `assets/` that it serves |
-| `crates/worker` | Polls feeds, delivers, classifies and indexes items, sends queued mail, deletes expired rows |
+| `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends queued mail, deletes what expired |
 | `crates/admin` | Operator commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
 | `crates/classify` | Model client, prompt, scoring, policies |
+| `crates/billing` | Orders and subscriptions through Stripe |
 | `crates/search` | Full-text search with Meilisearch |
 | `crates/mail` | Encrypted mail queue and SMTP |
 | `crates/crypto` | Envelope encryption, random tokens |
@@ -56,8 +56,8 @@ classified until you [connect a model](#connecting-a-model).
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool and classification, on real Postgres, pgBouncer and Meilisearch |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, the UI in a browser, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool, classification and billing, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, an order, the UI in a browser, key rotation, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
@@ -117,6 +117,7 @@ Never put these in `.env`; each goes in its own file under `secrets/`.
   callback with the provider, exactly:
   `https://<host>/api/auth/oauth/<github|google>/callback`
 
+- **Stripe**: see [Billing](#billing).
 - **Model**: see [Classification](#classification) and `.env.example`.
 
 `dev-secrets.sh` creates these files read-only: `chmod u+w` them first.
@@ -154,7 +155,7 @@ header GitHub uses.
 | `GET /api/digest` | P2 of the last day, P3 of the last 7 days |
 | `GET /api/search?q=` | the 50 best matches that contain every word |
 | `GET /api/overview` | unread counts, feeds that are down, too many P1 |
-| `GET /api/plan` | limits and usage |
+| `GET /api/plan` | limits, usage, and how the subscription stands |
 
 The archive holds what was archived and everything rated P4; the inbox holds the
 rest. Status and priority belong to the tenant, so a team shares them.
@@ -266,8 +267,8 @@ policy applies to items scored from then on.
 - The shared model classifies an item once for everybody. The call counts against
   the quota of one tenant who waits for the item: whoever has used the least of
   theirs. In the same order they are served, so a flood does not hold up others.
-- Quotas are 50, 5000 and 25,000 calls a day for Free, Pro and Team. Without quota
-  or model an item is scored as `unknown`, which makes it `unclassified`.
+- The plan limits the calls per day (`app.plans.model_calls`). Without quota or
+  model an item is scored as `unknown`, which makes it `unclassified`.
 - An answer that breaks the format, or names a CVE the item does not, is refused.
   After three, the item is parked in `app.failed_classification`. If the model
   cannot be reached, items get a provisional score and wait, for up to a day.
@@ -280,6 +281,76 @@ policy applies to items scored from then on.
 - Jobs are rows in `app.classification_jobs`, handed out by functions in
   `0004_classification.sql`. A row of `tenant_items` may only be `waiting` while
   its job exists.
+
+## Plans
+
+`app.plans` is the only place with the limits. The public pricing page repeats them
+in words, and a test compares the two. To change one, write a migration.
+
+| | How it is enforced |
+| --- | --- |
+| Sources | Adding one more is refused. After a change to a smaller plan the oldest sources run, as many as fit, and the others are `suspended`: to run another one, switch off or remove one of those. |
+| Items a day | What is over the limit does not arrive, not even later, and the app says how many were left out. The newest go first. The first 50 items of a new source do not count. |
+| Model calls | See [Classification](#classification). |
+| Retention | Older items leave the inbox. After a change of plan nothing is deleted for its age for 30 days. |
+| Seats | Inviting one more is refused. After a change to a smaller plan the owner and those who joined first keep theirs. The others keep their account, but see nothing. |
+
+Days start at midnight UTC. Deliveries at the same moment do not wait for each
+other, so a tenant can get a few items more than the limit.
+
+### Late payment
+
+| Since the first failure | `tenants.status` | |
+| --- | --- | --- |
+| up to 7 days | `grace` | everything works, and the app says so |
+| 7 to 14 days | `read_only` | items arrive, but nothing can be changed |
+| after 14 days | `paused` | nothing arrives either |
+
+Paying ends this at once, and cancelling leads to Free. Billing and everybody's own
+account stay usable throughout. The extractor `Authenticated` refuses changes, so a
+new endpoint does so unless it asks for `Account` or `Payer` instead.
+
+## Billing
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/prices` | public; what can be ordered |
+| `POST /api/billing/checkout` | `price`; returns the `url` of a page of Stripe's. Owner only |
+| `POST /api/billing/portal` | the same, to pay, change the plan, cancel, and see invoices |
+| `POST /api/stripe/events` | for Stripe, signed |
+
+Without `secrets/stripe_key` nothing can be ordered, and all else works. To set it
+up, with test keys first:
+
+1. Create two products, for Pro and Team, each with the recurring prices you want:
+   monthly, yearly, or both. Put the product ids in `.env`
+   (`FEED_STRIPE_PRODUCT_PRO`, `FEED_STRIPE_PRODUCT_TEAM`). Every active price of
+   these products is on offer, within 5 minutes. Archive one to stop selling it:
+   those who have it keep it.
+2. Create two restricted keys. `secrets/stripe_key`, for the web process, needs to
+   write Customers, Checkout Sessions and the customer portal, and to read
+   Subscriptions, Prices and Products. `secrets/stripe_read_key`, for the worker,
+   needs to read Customers and Subscriptions.
+3. Add a webhook endpoint at `https://<host>/api/stripe/events` for the events
+   `customer.subscription.*`, `invoice.paid`, `invoice.payment_failed` and
+   `customer.deleted`. Its signing secret goes in `secrets/stripe_webhook_secret`.
+4. In the settings of the customer portal, allow changing the payment method,
+   switching between the prices of the two products, and cancelling. Save them even
+   if you change nothing.
+5. Decide what Stripe does when a payment fails for good. If it cancels the
+   subscription, the tenant is on Free from then on.
+6. For taxes, set up Stripe Tax and then `FEED_STRIPE_TAX=true`.
+
+### How it works
+
+- Card details never come here: ordering and paying happen on pages of Stripe's.
+- An event only makes the worker look. It asks Stripe for the customer's current
+  subscriptions and stores what they mean, so it does not matter whether events
+  are late, repeated or out of order. It also looks once a day, in case one is lost.
+- The web role cannot change a plan, a status or anything else about billing. The
+  functions in `0006_billing.sql` do that, and only the worker may call them.
+- A plan that was set by hand stays until its tenant subscribes to something.
+- **Deleting a tenant does not cancel its subscription.** Cancel in Stripe first.
 
 ## Encryption
 

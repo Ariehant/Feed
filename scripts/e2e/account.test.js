@@ -61,6 +61,10 @@ describe("accounts and settings", () => {
 
     await page.getByRole("link", { name: "Billing" }).click();
     await page.getByText("1 of 3").waitFor();
+    // Back from paying, but nobody confirmed it.
+    await page.getByRole("button", { name: "Order Team for" }).click();
+    await page.getByText("Thank you. Your plan changes as soon as").waitFor();
+    await page.getByRole("heading", { name: "Free plan" }).waitFor();
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByRole("heading", { name: "Sign in" }).waitFor();
     await page.goto("/app/sources");
@@ -157,6 +161,20 @@ describe("accounts and settings", () => {
     await page.getByRole("link", { name: "Sessions" }).click();
     await page.getByText("This one").waitFor();
     await page.getByRole("heading", { name: "Chrome on Linux" }).first().waitFor();
+  });
+
+  test("prices, and managing a subscription", async () => {
+    const page = await open({ locale: "en-GB" });
+    await page.goto("/pricing");
+    await page.getByRole("row", { name: "Price" }).getByText("€9 a month, plus tax").waitFor();
+    await page.getByRole("row", { name: "Price" }).getByText("€499 a year, plus tax").waitFor();
+    await signIn(page, OWNER);
+    await page.getByRole("link", { name: "Billing" }).click();
+    await page.getByRole("heading", { name: "Team plan" }).waitFor();
+    await page.getByText("Renews on 1 January 2100").waitFor();
+    await page.getByRole("button", { name: "Pay, change or cancel" }).click();
+    await page.waitForURL("/app/billing?changed");
+    await page.getByText("Renews on").waitFor();
   });
 
   test("addresses that do not exist", async () => {

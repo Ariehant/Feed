@@ -25,6 +25,7 @@ pub enum Role {
 }
 
 /// An authenticated request.
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Session {
     pub id: Uuid,
@@ -35,6 +36,11 @@ pub struct Session {
     pub totp_enabled: bool,
     /// The password was right but the second factor is still missing.
     pub awaiting_totp: bool,
+    /// The plan has a seat for this user. If it shrinks, those who came last
+    /// lose theirs. The owner never does.
+    pub seated: bool,
+    /// A payment is overdue: nothing may be changed but that.
+    pub read_only: bool,
 }
 
 impl Session {
@@ -144,8 +150,14 @@ impl Auth {
         let mut tx = TenantTx::begin(&self.pool, tenant).await?;
         let session: Option<Session> = sqlx::query_as(
             "SELECT s.id, s.tenant_id, s.user_id, u.email, u.role, s.awaiting_totp,
-                    u.totp_secret IS NOT NULL AS totp_enabled
+                    u.totp_secret IS NOT NULL AS totp_enabled,
+                    t.status IN ('read_only', 'paused') AS read_only,
+                    u.role <> 'member' OR app.seat_limit(t.plan) > (
+                        SELECT count(*) FROM app.users o
+                        WHERE o.role <> 'member' OR (o.created_at, o.id) < (u.created_at, u.id)
+                    ) AS seated
              FROM app.sessions s JOIN app.users u ON u.id = s.user_id
+             JOIN app.tenants t ON t.id = s.tenant_id
              WHERE s.token_hash = $1 AND s.expires_at > now()
                AND s.last_seen_at > now() - interval '12 hours'",
         )
@@ -164,6 +176,16 @@ impl Auth {
             tx.commit().await?;
         }
         Ok(session)
+    }
+
+    /// Counts an attempt to order something or to manage the subscription.
+    ///
+    /// # Errors
+    /// [`AuthError::Throttled`] after too many.
+    pub async fn count_order(&self, session: &Session) -> Result<(), AuthError> {
+        throttle::ORDER_TENANT
+            .attempt(&self.pool, &session.tenant_id.to_string())
+            .await
     }
 
     /// The user's live sessions, most recently used first.

@@ -148,6 +148,7 @@ main.wide { display: flex; flex-direction: column; background: var(--panel); }
 .source h3 { font-weight: 600; }
 .badge { flex: none; font-size: 0.8rem; font-weight: 600; color: var(--muted); }
 .badge.healthy { color: var(--good); } .badge.degraded { color: var(--p2); } .badge.down { color: var(--p1); }
+.offers { list-style: none; padding: 0; width: 100%; display: grid; gap: 0.6rem; }
 .secret { width: 100%; display: grid; grid-template-columns: 4.5rem 1fr auto; gap: 0.6rem; align-items: center; font-size: 0.9rem; }
 .figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .figure { background: var(--panel); padding: 0.8rem 1rem; display: grid; font-size: 0.87rem; color: var(--muted); }

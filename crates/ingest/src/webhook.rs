@@ -50,7 +50,8 @@ pub(crate) async fn create_secret(
 /// `sha256=<hex>`, an HMAC of the body. Returns whether it was accepted.
 ///
 /// # Errors
-/// If the database is unavailable.
+/// [`IngestError::Suspended`] if the plan has no room for the source, or if the
+/// database is unavailable.
 pub async fn accept(
     pool: &PgPool,
     ring: &KeyRing,
@@ -77,6 +78,15 @@ pub async fn accept(
     let secret = keystore::open(&mut tx, ring, Purpose::WebhookSecret(feed), &sealed).await?;
     if !is_signed(&secret, signature, body) {
         return Ok(false);
+    }
+    // Said only to the right sender, who might otherwise wonder.
+    let suspended: Option<bool> =
+        sqlx::query_scalar("SELECT suspended FROM app.subscriptions WHERE feed_id = $1")
+            .bind(feed)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if suspended == Some(true) {
+        return Err(IngestError::Suspended);
     }
     let sealed = keystore::seal(&mut tx, ring, Purpose::WebhookBody, body).await?;
     let pushed = Pushed {

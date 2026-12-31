@@ -51,8 +51,21 @@ services:
       FEED_OAUTH_GITHUB_CLIENT_SECRET_FILE: /run/secrets/oauth_github_secret
       FEED_OAUTH_GOOGLE_CLIENT_ID: ${FEED_OAUTH_GOOGLE_CLIENT_ID:-}
       FEED_OAUTH_GOOGLE_CLIENT_SECRET_FILE: /run/secrets/oauth_google_secret
-    secrets: [db_web_password, kek, search_key, oauth_github_secret, oauth_google_secret]
-    # egress: the breached-password list and the OAuth providers.
+      # Paid plans can be ordered once secrets/stripe_key has a key.
+      FEED_STRIPE_PRODUCT_PRO: ${FEED_STRIPE_PRODUCT_PRO:-}
+      FEED_STRIPE_PRODUCT_TEAM: ${FEED_STRIPE_PRODUCT_TEAM:-}
+      FEED_STRIPE_TAX: ${FEED_STRIPE_TAX:-}
+      FEED_STRIPE_KEY_FILE: /run/secrets/stripe_key
+      FEED_STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/stripe_webhook_secret
+    secrets:
+      - db_web_password
+      - kek
+      - search_key
+      - oauth_github_secret
+      - oauth_google_secret
+      - stripe_key
+      - stripe_webhook_secret
+    # egress: the breached-password list, the OAuth providers and Stripe.
     networks: [frontend, pool, search, egress]
     depends_on: &needs-schema
       migrate: { condition: service_completed_successfully }
@@ -102,6 +115,10 @@ services:
       FEED_MODEL_API_KEY_FILE: /run/secrets/model_api_key
       FEED_MODEL_CLIENT_CERT_FILE: /run/secrets/model_client_cert
       FEED_MODEL_CA_FILE: /run/secrets/model_ca
+      # Subscriptions are followed once secrets/stripe_read_key has a key.
+      FEED_STRIPE_PRODUCT_PRO: ${FEED_STRIPE_PRODUCT_PRO:-}
+      FEED_STRIPE_PRODUCT_TEAM: ${FEED_STRIPE_PRODUCT_TEAM:-}
+      FEED_STRIPE_KEY_FILE: /run/secrets/stripe_read_key
     secrets:
       - db_worker_password
       - kek
@@ -111,6 +128,7 @@ services:
       - model_api_key
       - model_client_cert
       - model_ca
+      - stripe_read_key
     networks: [pool, search, egress]
     depends_on: *needs-schema
 
@@ -237,6 +255,9 @@ secrets:
   oauth_github_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_github_secret" }
   oauth_google_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_google_secret" }
   s3_secret_access_key: { file: "${FEED_SECRETS_DIR:-./secrets}/s3_secret_access_key" }
+  stripe_key: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_key" }
+  stripe_read_key: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_read_key" }
+  stripe_webhook_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_webhook_secret" }
   model_api_key: { file: "${FEED_SECRETS_DIR:-./secrets}/model_api_key" }
   model_client_cert: { file: "${FEED_SECRETS_DIR:-./secrets}/model_client_cert" }
   model_ca: { file: "${FEED_SECRETS_DIR:-./secrets}/model_ca" }

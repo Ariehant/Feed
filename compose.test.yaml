@@ -11,5 +11,14 @@ services:
   search:
     ports: ["127.0.0.1:${FEED_TEST_SEARCH_PORT:-57700}:7700"]
     networks: [search, host-access]
+  # Stripe's own stand-in: knows its API, but remembers nothing.
+  stripe:
+    image: stripe/stripe-mock:v0.208.0@sha256:ecaee43a151c7313ada1c02db1ef299da6b0d1cee8f0b9414a8ac1df980c5dbf
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports: ["127.0.0.1:${FEED_TEST_STRIPE_PORT:-52111}:12111"]
+    networks: [host-access]
 networks:
   host-access:

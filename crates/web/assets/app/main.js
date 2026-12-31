@@ -1,10 +1,10 @@
 // The frame around the pages: navigation, notices and the keyboard.
 
 import { acceptInvitation, forgotPassword, login, resetPassword, secondFactor, signup, verifyEmail } from "./account.js";
-import { api, get } from "./api.js";
-import { button, h, replace, toast } from "./dom.js";
+import { ApiError, api, get } from "./api.js";
+import { button, h, number, replace, toast } from "./dom.js";
 import { health, sources } from "./sources.js";
-import { archive, digest, inbox, keyHelp, search } from "./triage.js";
+import { archive, digest, freeze, inbox, keyHelp, search } from "./triage.js";
 import { billing, policies, sessions, settings, team } from "./workspace.js";
 
 /** Pages for people who are not signed in. */
@@ -30,6 +30,8 @@ const PRIVATE = {
   "/app/team": ["Team", team],
   "/app/sessions": ["Sessions", sessions],
 };
+/** What is left for somebody whose workspace has no seat for them. */
+const PERSONAL = ["/app/settings", "/app/billing", "/app/sessions"];
 const OVERVIEW_EVERY = 30_000;
 
 const root = document.getElementById("app");
@@ -70,11 +72,12 @@ async function show() {
     me ??= await get("/api/auth/me");
     context.me = me;
     if (me.totp_enrolment_required && pathname !== "/app/settings") return go("/app/settings");
-    if (!me.totp_enrolment_required) overview ??= await get("/api/overview");
+    if (!me.totp_enrolment_required && me.seated) overview ??= await get("/api/overview");
     context.overview = overview;
     if (mine !== visit) return;
     frame ??= buildFrame();
     frame.update(pathname);
+    if (!me.seated && !PERSONAL.includes(pathname)) throw new ApiError("unseated");
     const next = await PRIVATE[pathname][1](context);
     if (mine !== visit) return;
     page = next;
@@ -87,7 +90,9 @@ async function show() {
     await next.list?.start();
   } catch (error) {
     if (mine !== visit || error.code === "not_signed_in") return;
-    const retry = h("div", { class: "empty" }, h("h2", {}, "This did not load"), h("p", {}, error.message), button("Try again", show, { class: "primary" }));
+    const unseated = error.code === "unseated";
+    const retry = h("div", { class: "empty" }, h("h2", {}, unseated ? "There is no seat for you" : "This did not load"), h("p", {}, error.message),
+      !unseated && button("Try again", show, { class: "primary" }));
     replace(frame?.main ?? root, retry);
     if (!error.code) console.error(error);
   }
@@ -154,10 +159,23 @@ function buildFrame() {
     },
     notify() {
       if (!overview) return;
-      const { unread, down } = overview;
+      const { unread, down, status } = overview;
+      freeze(status === "read_only" || status === "paused");
       const total = unread.p1 + unread.p2 + unread.p3 + unread.waiting;
       replace(count, total >= 1000 ? "999+" : total || "");
+      const bill = h("a", { href: "/app/billing" }, "See billing");
+      const overdue = {
+        grace: "The last payment failed. ",
+        read_only: "A payment is overdue. You can read, but not change anything. ",
+        paused: "A payment is overdue. No new items arrive, and nothing can be changed. ",
+      }[status];
+      const waiting = overview.sources_suspended;
+      const left = overview.items_left_out_today;
       replace(notices,
+        overdue && h("p", {}, overdue, bill),
+        !overdue && waiting > 0 && h("p", {}, `${waiting === 1 ? "One source waits" : `${waiting} sources wait`}, because your plan includes fewer. `,
+          h("a", { href: "/app/sources" }, "Choose which ones run")),
+        !overdue && left > 0 && h("p", {}, `${left === 1 ? "One item was" : `${number(left)} items were`} left out today, because your plan's limit was reached. `, bill),
         down.length > 0 && h("p", {}, down.length === 1 ? `${down[0].name} has been down for a while. ` : `${down.length} sources have been down for a while. `,
           h("a", { href: "/app/health" }, "See why")),
         overview.too_many_p1 && h("p", {}, `${overview.p1_last_day} items were P1 in the last day, which is too many to be urgent. `,
@@ -170,7 +188,7 @@ let refreshing;
 function refreshOverview() {
   clearTimeout(refreshing);
   refreshing = setTimeout(async () => {
-    if (!me || me.totp_enrolment_required || document.hidden) return;
+    if (!me?.seated || me.totp_enrolment_required || document.hidden) return;
     try {
       overview = await get("/api/overview");
       frame?.notify();

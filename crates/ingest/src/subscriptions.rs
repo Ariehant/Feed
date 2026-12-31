@@ -14,8 +14,6 @@ use crate::{
     webhook,
 };
 
-/// The most any plan allows. Limits per plan come with billing.
-const MAX_SUBSCRIPTIONS: i64 = 500;
 /// How many recent items a new subscriber gets at once.
 const BACKFILL: i32 = 50;
 
@@ -25,7 +23,7 @@ pub enum SubscriptionError {
     Url(#[from] UrlError),
     #[error("already subscribed")]
     Exists,
-    #[error("too many subscriptions")]
+    #[error("the plan has no room for another source")]
     TooMany,
     #[error("polls can be 15 minutes to 24 hours apart")]
     Interval,
@@ -46,6 +44,8 @@ pub struct Subscription {
     pub adapter: String,
     pub title: Option<String>,
     pub enabled: bool,
+    /// Over what the plan includes, or the tenant is paused: nothing arrives.
+    pub suspended: bool,
     pub poll_minutes: Option<i32>,
     /// Its items are P1 at once, without being classified.
     pub allowlisted: bool,
@@ -69,7 +69,7 @@ pub struct Changes {
 /// If the database is unavailable.
 pub async fn list(tx: &mut TenantTx) -> Result<Vec<Subscription>, SubscriptionError> {
     let found = sqlx::query_as(
-        "SELECT f.id, f.url, f.adapter, f.title, s.enabled,
+        "SELECT f.id, f.url, f.adapter, f.title, s.enabled, s.suspended,
                 (extract(epoch FROM s.poll_override) / 60)::int AS poll_minutes, s.allowlisted,
                 app.feed_health(f.id) AS health, f.last_error, f.last_success_at
          FROM app.subscriptions s JOIN app.feeds f ON f.id = s.feed_id
@@ -84,7 +84,7 @@ pub async fn list(tx: &mut TenantTx) -> Result<Vec<Subscription>, SubscriptionEr
 /// already, its recent items are delivered right away.
 ///
 /// # Errors
-/// If the URL may not be fetched, or the tenant has it or too many already.
+/// If the URL may not be fetched, the tenant has it already, or the plan is full.
 pub async fn add(
     tx: &mut TenantTx,
     url: &str,
@@ -104,7 +104,7 @@ pub async fn add(
 /// Creates a source that others push to. The key is shown only this once.
 ///
 /// # Errors
-/// If the name is empty, or the tenant has too many subscriptions.
+/// If the name is empty, or the plan is full.
 pub async fn add_webhook(
     tx: &mut TenantTx,
     ring: &KeyRing,
@@ -145,12 +145,12 @@ async fn subscribe(
     feed: Uuid,
     allowlisted: bool,
 ) -> Result<(), SubscriptionError> {
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM app.subscriptions")
-        .fetch_one(&mut **tx)
+    // The same lock as in app.limit_sources, or two requests could both take the
+    // last place.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('app.sources' || $1::text, 0))")
+        .bind(tx.tenant())
+        .execute(&mut **tx)
         .await?;
-    if count >= MAX_SUBSCRIPTIONS {
-        return Err(SubscriptionError::TooMany);
-    }
     let added = sqlx::query(
         "INSERT INTO app.subscriptions (tenant_id, feed_id, allowlisted) VALUES ($1, $2, $3)
          ON CONFLICT DO NOTHING",
@@ -163,6 +163,24 @@ async fn subscribe(
     if added.rows_affected() == 0 {
         return Err(SubscriptionError::Exists);
     }
+    // Those that are switched off count too, or there would be no end to them.
+    let full: bool = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM app.subscriptions) > p.sources
+         FROM app.tenants t JOIN app.plans p ON p.name = t.plan",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if full {
+        return Err(SubscriptionError::TooMany);
+    }
+    limit_sources(tx).await
+}
+
+/// Decides anew which sources run, after any of them changed.
+async fn limit_sources(tx: &mut TenantTx) -> Result<(), SubscriptionError> {
+    sqlx::query("SELECT app.limit_own_sources()")
+        .execute(&mut **tx)
+        .await?;
     Ok(())
 }
 
@@ -196,7 +214,7 @@ pub async fn update(
     if updated.rows_affected() == 0 {
         return Err(SubscriptionError::NotFound);
     }
-    Ok(())
+    limit_sources(tx).await
 }
 
 /// Ends a subscription. Items already delivered stay. A webhook stops working.
@@ -215,5 +233,5 @@ pub async fn remove(tx: &mut TenantTx, feed: Uuid) -> Result<(), SubscriptionErr
     if removed.rows_affected() == 0 {
         return Err(SubscriptionError::NotFound);
     }
-    Ok(())
+    limit_sources(tx).await
 }

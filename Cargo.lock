@@ -727,6 +727,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "feed-billing"
+version = "0.1.0"
+dependencies = [
+ "data-encoding",
+ "feed-common",
+ "feed-db",
+ "hmac",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "feed-classify"
 version = "0.1.0"
 dependencies = [
@@ -943,6 +965,7 @@ dependencies = [
  "blake3",
  "data-encoding",
  "feed-auth",
+ "feed-billing",
  "feed-classify",
  "feed-common",
  "feed-crypto",
@@ -961,6 +984,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "subtle",
+ "time",
  "tokio",
  "tower",
  "tower-http 0.7.1",
@@ -975,6 +999,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "feed-billing",
  "feed-classify",
  "feed-common",
  "feed-crypto",

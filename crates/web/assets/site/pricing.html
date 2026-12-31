@@ -8,6 +8,7 @@
 <meta name="description" content="What the Free, Pro and Team plans include.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/site.css">
+<script type="module" src="/assets/pricing.js"></script>
 </head>
 <body>
 <header>
@@ -19,11 +20,12 @@
 </header>
 <main class="text">
 <h1>Pricing</h1>
-<p>Free is open now. Prices for Pro and Team will be here before they can be ordered.</p>
+<p id="order">Free is open now. Pro and Team cannot be ordered at the moment.</p>
 <div class="scroll">
 <table>
 <thead><tr><th scope="col">Per workspace</th><th scope="col">Free</th><th scope="col">Pro</th><th scope="col">Team</th></tr></thead>
 <tbody>
+<tr id="prices" hidden><th scope="row">Price</th><td>free</td><td id="price-pro"></td><td id="price-team"></td></tr>
 <tr><th scope="row">Sources</th><td>3</td><td>100</td><td>500</td></tr>
 <tr><th scope="row">Items a day</th><td>50</td><td>5,000</td><td>25,000</td></tr>
 <tr><th scope="row">Items are kept</th><td>30 days</td><td>365 days</td><td>365 days</td></tr>
@@ -34,6 +36,10 @@
 </table>
 </div>
 <p>Push is not available yet.</p>
+<h2>At the limits</h2>
+<p>When a day&#8217;s items are used up, no more arrive until midnight UTC, and you see how many were left out. The first 50 items of a new source do not count.</p>
+<p>If you change to a smaller plan, your oldest sources keep running, as many as fit, and the others wait. Older items stay for another 30 days.</p>
+<p>If a payment fails, everything works for 7 more days. Then you can only read, and after another 7 days no new items arrive, until it is paid or you cancel. Cancelling takes you back to Free.</p>
 </main>
 <footer>
 <a href="/pricing">Pricing</a>

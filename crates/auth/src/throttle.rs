@@ -26,6 +26,8 @@ pub(crate) const MAIL_IP: Limit = Limit::new("mail-ip", 10);
 
 /// Invitations of one tenant, which could otherwise be withdrawn and repeated.
 pub(crate) const INVITE_TENANT: Limit = Limit::new("invite-tenant", 20);
+/// Each one is several calls to the payment provider.
+pub(crate) const ORDER_TENANT: Limit = Limit::new("order-tenant", 20);
 
 impl Limit {
     const fn new(scope: &'static str, free: i32) -> Self {

@@ -31,6 +31,8 @@ pub use text::tidy;
 /// Something of ours failed, as opposed to a feed. Worth trying again.
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
+    #[error("the plan has no room for this source")]
+    Suspended,
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error("object storage: {0}")]

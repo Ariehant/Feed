@@ -2,6 +2,7 @@
 
 import { api, get } from "./api.js";
 import { ago, button, confirm, copy, field, form, h, number, replace, svg, toast } from "./dom.js";
+import { price } from "./prices.js";
 
 export async function policies({ me, reload }) {
   const policy = await get("/api/policy");
@@ -36,7 +37,7 @@ export async function policies({ me, reload }) {
 
 export async function settings({ me, reload, reloadMe }) {
   const manages = me.role !== "member";
-  const model = me.totp_enrolment_required ? null : await get("/api/model");
+  const model = me.totp_enrolment_required || !me.seated ? null : await get("/api/model");
   return {
     title: "Settings",
     node: [
@@ -115,32 +116,82 @@ function ownModel(model, manages, reload) {
   return card;
 }
 
-export async function billing() {
-  const plan = await get("/api/plan");
-  const { limits, usage } = plan;
-  const name = plan.name[0].toUpperCase() + plan.name.slice(1);
-  const states = { grace: "A payment failed. Everything still works for a few days.", read_only: "A payment failed. You can read, but not change anything.",
-    paused: "A payment failed. No new items arrive." };
+const planName = (plan) => plan[0].toUpperCase() + plan.slice(1);
+const day = (time) => new Date(time).toLocaleDateString(undefined, { dateStyle: "long" });
+/** Leaves for a page of Stripe's. */
+const visitStripe = async (path, body = {}) => location.assign((await api("POST", path, body)).url);
+
+export async function billing({ me, params, reload }) {
+  const [plan, offers] = await Promise.all([get("/api/plan"), get("/api/prices").catch(() => null)]);
+  const back = params.has("ordered") || params.has("changed");
+  if (back) awaitStripe(plan, params.has("ordered"), reload);
+  const { limits, usage, payment } = plan;
   const used = (label, value, most) => h("div", { class: "usage" },
     h("span", { id: `u-${label}` }, label), h("span", {}, `${number(value)} of ${number(most)}`),
     h("meter", { "aria-labelledby": `u-${label}`, min: 0, max: most, high: most * 0.9, value: Math.min(value, most) }));
   return {
     title: "Billing",
     node: [
-      states[plan.status] && h("p", { class: "note" }, states[plan.status]),
-      h("section", { class: "card" }, h("h2", {}, `${name} plan`),
+      params.has("ordered") && !payment.subscribed && h("p", { class: "note", role: "status" }, "Thank you. Your plan changes as soon as the payment is confirmed, usually within seconds."),
+      plan.status !== "active" && h("p", { class: "note" }, {
+        grace: `The last payment failed. Everything works until ${day(payment.read_only_at)}. After that you can only read, and from ${day(payment.paused_at)} no new items arrive.`,
+        read_only: `A payment is overdue. You can read, but not change anything. From ${day(payment.paused_at)} no new items arrive.`,
+        paused: "A payment is overdue. No new items arrive, and nothing can be changed.",
+      }[plan.status], " Pay, or cancel to go back to Free."),
+      h("section", { class: "card" }, h("h2", {}, `${planName(plan.name)} plan`),
         used("Sources", usage.sources, limits.sources), used("Items today", usage.items_today, limits.items_per_day),
         used("Model calls today", usage.model_calls_today, limits.items_per_day), used("People", usage.seats, limits.seats),
-        h("p", { class: "quiet" }, `Items are kept for ${limits.retention_days} days. Days start at midnight UTC.`)),
-      h("section", { class: "card" }, h("h2", {}, "Change your plan"),
-        h("p", {}, "Paid plans cannot be ordered yet. ", h("a", { href: "/pricing" }, "Compare the plans"))),
+        usage.sources_suspended > 0 && h("p", { class: "note" }, "Some sources wait, because there are more than the plan includes. ", h("a", { href: "/app/sources" }, "Choose which ones run")),
+        usage.items_left_out_today > 0 && h("p", { class: "note" }, `Items left out today because the limit was reached: ${number(usage.items_left_out_today)}`),
+        h("p", { class: "quiet" }, `Items are kept for ${limits.retention_days} days. Days start at midnight UTC.`),
+        plan.items_kept_until && h("p", { class: "quiet" }, `Because the plan changed, nothing is deleted for its age before ${day(plan.items_kept_until)}.`)),
+      subscription(plan, offers, me.role !== "member"),
     ],
   };
+}
+
+function subscription({ name, status, payment }, offers, manages) {
+  const card = h("section", { class: "card" });
+  const compare = h("a", { href: "/pricing" }, "Compare the plans");
+  const portal = (label, props) => button(label, () => visitStripe("/api/billing/portal"), props);
+  if (payment.subscribed) {
+    replace(card, h("h2", {}, "Subscription"),
+      payment.ends_at && h("p", {}, `Cancelled. ${planName(name)} stays until ${day(payment.ends_at)}, then you are on Free.`),
+      status === "active" && payment.renews_at && h("p", {}, `Renews on ${day(payment.renews_at)}.`),
+      manages && portal("Pay, change or cancel", { class: "primary" }),
+      manages && h("p", { class: "quiet" }, "Opens a page of Stripe, who handle payments. Invoices are there, too."));
+    return card;
+  }
+  const order = ({ price: id, ...offer }) => h("li", { class: "line" }, h("h3", {}, `${planName(offer.plan)}, ${price(offer)}`),
+    button("Order", () => visitStripe("/api/billing/checkout", { price: id }), { "aria-label": `Order ${planName(offer.plan)} for ${price(offer)}` }));
+  replace(card, h("h2", {}, "Change your plan"),
+    offers === null ? h("p", {}, "The prices did not load. Try again in a moment.")
+      : offers.length === 0 ? h("p", {}, "Paid plans cannot be ordered at the moment. ", compare)
+        : manages ? [h("ul", { class: "offers" }, offers.map(order)), h("p", { class: "quiet" }, "You pay on a page of Stripe, who handle payments. ", compare)]
+          : h("p", {}, "The owner of the workspace can order another plan. ", compare),
+    manages && payment.known && portal("Invoices"));
+  return card;
+}
+
+/** Stripe tells the server, not the browser, so ask until something changed. */
+async function awaitStripe(before, ordered, reload) {
+  const address = location.href;
+  for (let i = 0; i < (ordered ? 40 : 10); i += 1) {
+    await new Promise((resolve) => { setTimeout(resolve, 1500); });
+    if (location.href !== address) return;
+    const now = await get("/api/plan").catch(() => before);
+    const about = ({ name, status, payment }) => JSON.stringify([name, status, payment]);
+    if (about(now) !== about(before)) break;
+  }
+  if (location.href !== address) return;
+  history.replaceState(null, "", "/app/billing");
+  await reload();
 }
 
 export async function team({ me, reload }) {
   const { seats, members, invitations } = await get("/api/team");
   const manages = me.role !== "member";
+  const seated = members.filter((member) => member.seated).length;
   const free = seats - members.length - invitations.length;
   return {
     title: "Team",
@@ -152,11 +203,11 @@ export async function team({ me, reload }) {
           await reload();
         }, field({ label: "Email", name: "email", type: "email", required: true,
           hint: "They share your sources, policies and inbox. Only you can change sources, policies and the team." }), h("button", { class: "primary" }, "Invite"))
-          : h("p", {}, seats === 1 ? "Your plan is for one person. " : `All ${seats} seats are taken. `, seats === 1 && h("a", { href: "/pricing" }, "Compare the plans"))),
+          : h("p", {}, seats === 1 ? "Your plan is for one person. " : `All ${seats} seats are taken. `, seats === 1 && h("a", { href: "/app/billing" }, "Change your plan"))),
       h("div", { class: "scroll" }, h("table", {},
         h("thead", {}, h("tr", {}, ["Person", "Role", "Second factor", ""].map((name) => h("th", { scope: "col" }, name || h("span", { class: "sr" }, "Action"))))),
         h("tbody", {},
-          members.map((member) => h("tr", {}, h("th", { scope: "row" }, member.email, member.email === me.email && " (you)"),
+          members.map((member) => h("tr", {}, h("th", { scope: "row" }, member.email, member.email === me.email && " (you)", !member.seated && h("span", { class: "badge degraded" }, " No seat")),
             h("td", {}, member.role === "member" ? "Member" : "Owner"), h("td", {}, member.totp_enabled ? "On" : "Off"),
             h("td", {}, manages && member.role === "member" && button("Remove", async () => {
               if (!await confirm(`Remove ${member.email}? Their account is deleted.`, "Remove")) return;
@@ -168,6 +219,7 @@ export async function team({ me, reload }) {
               await api("DELETE", `/api/team/invitations/${invitation.id}`);
               await reload();
             }))))))),
+      seated < members.length && h("p", { class: "note" }, "Your plan has fewer seats than people. Those who joined last cannot use the workspace until there is room."),
       h("p", { class: "quiet" }, `${members.length + invitations.length} of ${seats} ${seats === 1 ? "seat" : "seats"} taken.`),
     ],
   };

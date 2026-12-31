@@ -21,7 +21,23 @@ services:
     security_opt: ["no-new-privileges:true"]
     volumes: ["./scripts/smoke:/srv:ro"]
     networks: [storage]
+  stripe:
+    build: deploy/caddy
+    command: ["caddy", "run", "--config", "/srv/stripe.caddyfile"]
+    environment:
+      FEED_PUBLIC_URL: ${FEED_PUBLIC_URL}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./scripts/smoke:/srv:ro"]
+    tmpfs: ["/state:uid=65532,gid=65532"]
+    networks: [frontend, storage]
+  web:
+    environment:
+      FEED_STRIPE_URL: http://stripe:8000
   worker:
+    environment:
+      FEED_STRIPE_URL: http://stripe:8000
     networks: [fake-internet]
 
 networks:

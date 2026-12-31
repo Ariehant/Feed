@@ -30,6 +30,7 @@ async fn pages_are_served_and_cached_until_they_change() {
         ("/verify-email", "text/html", "/assets/main.js"),
         ("/accept-invitation", "text/html", "/assets/main.js"),
         ("/assets/main.js", "text/javascript", "import"),
+        ("/assets/pricing.js", "text/javascript", "./prices.js"),
         ("/assets/app.css", "text/css", ":root"),
         ("/robots.txt", "text/plain", "Disallow: /app"),
     ] {
@@ -60,7 +61,7 @@ async fn pages_are_served_and_cached_until_they_change() {
 #[ignore = "needs scripts/test-db.sh"]
 async fn the_plan_shows_what_is_used() {
     let server = Server::start().await;
-    let (mut browser, email) = server.signed_in().await;
+    let (mut browser, _) = server.signed_in().await;
     let feed = json!({ "url": format!("https://{}.example.com/", Uuid::new_v4().simple()) });
     browser
         .post("/api/feeds", feed)
@@ -70,31 +71,65 @@ async fn the_plan_shows_what_is_used() {
     assert_eq!(
         plan,
         json!({
-            "name": "free", "status": "active",
+            "name": "free", "status": "active", "items_kept_until": null,
             "limits": { "sources": 3, "items_per_day": 50, "retention_days": 30, "seats": 1,
                         "own_model": false, "push": ["ntfy"] },
-            "usage": { "sources": 1, "items_today": 0, "model_calls_today": 0, "seats": 1 },
+            "usage": { "sources": 1, "sources_suspended": 0, "items_today": 0,
+                       "items_left_out_today": 0, "model_calls_today": 0, "seats": 1 },
+            "payment": { "known": false, "subscribed": false, "renews_at": null, "ends_at": null,
+                         "read_only_at": null, "paused_at": null },
         })
     );
-    // The numbers that the database enforces are the same.
-    for (name, calls, seats) in [("free", 50, 1), ("pro", 5000, 1), ("team", 25000, 10)] {
-        let same: bool =
-            sqlx::query_scalar("SELECT app.model_quota($1) = $2 AND app.seat_limit($1) = $3")
-                .bind(name)
-                .bind(calls)
-                .bind(seats)
-                .fetch_one(&mut connect("postgres").await)
-                .await
-                .unwrap();
-        assert!(same, "{name}");
-        sqlx::query("UPDATE app.tenants SET plan = $2 WHERE id = (SELECT tenant_id FROM app.users WHERE email = $1)")
-            .bind(&email)
-            .bind(name)
-            .execute(&mut connect("postgres").await)
-            .await
-            .unwrap();
-        let limits = browser.get("/api/plan").await.body["limits"].take();
-        assert_eq!(limits["items_per_day"], calls);
-        assert_eq!(limits["seats"], seats);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_pricing_page_states_the_limits_that_are_enforced() {
+    #[derive(sqlx::FromRow)]
+    struct Plan {
+        sources: i32,
+        items_per_day: i32,
+        model_calls: i32,
+        retention_days: i32,
+        seats: i32,
+        own_model: bool,
+        push: Vec<String>,
     }
+    fn number(value: i32) -> String {
+        let digits = value.to_string();
+        match digits.split_at_checked(digits.len().saturating_sub(3)) {
+            Some((thousands, rest)) if !thousands.is_empty() => format!("{thousands},{rest}"),
+            _ => digits,
+        }
+    }
+    let plans: Vec<Plan> = sqlx::query_as(
+        "SELECT sources, items_per_day, model_calls, retention_days, seats, own_model, push
+         FROM app.plans ORDER BY array_position('{free,pro,team}', name)",
+    )
+    .fetch_all(&mut connect("postgres").await)
+    .await
+    .unwrap();
+    let server = Server::start().await;
+    let (_, _, page) = fetch(&server, "/pricing", None).await;
+    let row = |name: &str, cell: &dyn Fn(usize) -> String| {
+        let cells = [0, 1, 2].map(cell).join("</td><td>");
+        let row = format!("<th scope=\"row\">{name}</th><td>{cells}</td></tr>");
+        assert!(page.contains(&row), "the pricing page lacks {row}");
+    };
+    row("Sources", &|n| number(plans[n].sources));
+    row("Items a day", &|n| number(plans[n].items_per_day));
+    row("Items are kept", &|n| {
+        format!("{} days", plans[n].retention_days)
+    });
+    row("People", &|n| number(plans[n].seats));
+    row("Your own model", &|n| {
+        if plans[n].own_model { "yes" } else { "no" }.to_owned()
+    });
+    row("Push for P1", &|n| plans[n].push.join(", "));
+    // The billing page shows one number for both.
+    assert!(
+        plans
+            .iter()
+            .all(|plan| plan.items_per_day == plan.model_calls)
+    );
 }

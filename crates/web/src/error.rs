@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use feed_auth::AuthError;
+use feed_billing::BillingError;
 use feed_classify::settings::SettingsError;
 use feed_ingest::{IngestError, inbox::InboxError, subscriptions::SubscriptionError};
 use feed_search::SearchError;
@@ -16,6 +17,12 @@ pub enum ApiError {
     /// A superadmin must set up a second factor before anything else.
     TotpRequired,
     NotFound,
+    /// The plan has no seat for this member any more.
+    Unseated,
+    /// A payment is overdue, so nothing can be changed.
+    ReadOnly,
+    /// There is no connection to a payment provider.
+    NotForSale,
     /// A webhook delivery that is not from the expected sender.
     Signature,
     Subscription(SubscriptionError),
@@ -23,6 +30,13 @@ pub enum ApiError {
     Settings(SettingsError),
     Inbox(InboxError),
     Search(SearchError),
+    Billing(BillingError),
+}
+
+impl From<BillingError> for ApiError {
+    fn from(error: BillingError) -> Self {
+        Self::Billing(error)
+    }
 }
 
 impl From<AuthError> for ApiError {
@@ -79,6 +93,20 @@ impl IntoResponse for ApiError {
             Self::NotSignedIn => (StatusCode::UNAUTHORIZED, "not_signed_in"),
             Self::TotpRequired => (StatusCode::FORBIDDEN, "totp_enrolment_required"),
             Self::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+            Self::Unseated => (StatusCode::FORBIDDEN, "unseated"),
+            Self::ReadOnly => (StatusCode::PAYMENT_REQUIRED, "read_only"),
+            Self::NotForSale => (StatusCode::NOT_FOUND, "not_for_sale"),
+            Self::Billing(error) => match error {
+                BillingError::Price => (StatusCode::UNPROCESSABLE_ENTITY, "price"),
+                BillingError::Subscribed => (StatusCode::CONFLICT, "already_paying"),
+                BillingError::NoCustomer => (StatusCode::CONFLICT, "never_ordered"),
+                BillingError::NoPrices => (StatusCode::BAD_GATEWAY, "billing_unavailable"),
+                BillingError::Stripe(cause) => {
+                    tracing::error!(%cause, "the payment provider failed");
+                    (StatusCode::BAD_GATEWAY, "billing_unavailable")
+                }
+                BillingError::Database(cause) => internal(cause),
+            },
             Self::Auth(error) => match error {
                 AuthError::Invalid(reason) => (StatusCode::UNPROCESSABLE_ENTITY, *reason),
                 AuthError::Credentials => (StatusCode::UNAUTHORIZED, "invalid_credentials"),
@@ -105,6 +133,7 @@ impl IntoResponse for ApiError {
                 SubscriptionError::Key(cause) => internal(cause),
                 SubscriptionError::Database(cause) => internal(cause),
             },
+            Self::Ingest(IngestError::Suspended) => (StatusCode::PAYMENT_REQUIRED, "suspended"),
             Self::Ingest(cause) => internal(cause),
             Self::Settings(error) => match error {
                 SettingsError::Keywords => (StatusCode::UNPROCESSABLE_ENTITY, "keywords"),
