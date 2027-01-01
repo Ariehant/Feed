@@ -179,7 +179,7 @@ services:
     secrets: [search_master_key]
     networks: [search_web, search_worker]
     healthcheck:
-      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7700/health"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7700/health"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -235,10 +235,7 @@ services:
 
   pgbouncer:
     <<: *hardened
-    image: edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c
-    # The image's own entrypoint writes credentials to disk and logs its config.
-    entrypoint: ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]
-    command: []
+    build: deploy/pgbouncer
     volumes: ["./deploy/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro"]
     secrets: [pgbouncer_userlist]
     networks: [data, pool_web, pool_worker]

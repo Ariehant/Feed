@@ -50,7 +50,8 @@ somebody else, which should happen before paying customers come.**
 | 19 | low | A request refused before its body had arrived sometimes ended in a 502 instead of the reason. Found while testing the fix for 10 | The body is read to its end |
 | 20 | low | Database statements and containers had no limits | Timeouts per role, memory limits per container |
 | 21 | low | The console held Stripe's webhook secret, which it does not need | Taken away |
-| 22 | low | A release could be made from any commit, its images had no SBOM and no scan, and the README verified one image of seven | Only from the default branch; SBOM attached, scan in CI, `scripts/verify-release.sh` checks all |
+| 22 | low | A release could be made from any commit, its images had no SBOM and no scan, and the README verified one image of seven | Only from the default branch; SBOM attached, scan in CI (see 23), `scripts/verify-release.sh` checks all |
+| 23 | low | The published images of Caddy, Meilisearch and PgBouncer had libraries with known flaws (OpenSSL, zlib, BusyBox, Go). The new scan found them | The same versions on a current base; Caddy is built here, with current Go and libraries |
 
 No way was found into another tenant's data, and none to make the worker ask for an
 address inside.

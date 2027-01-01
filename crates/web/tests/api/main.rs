@@ -345,7 +345,10 @@ async fn next_mail(to: &str) -> Email {
     let worker = pool("feed_worker").await;
     for _ in 0..100 {
         let mut mailbox = MAILBOX.lock().await;
-        for queued in feed_mail::receive(&worker, &key_ring(), 50).await.unwrap() {
+        let mut received = feed_mail::receive(&worker, &key_ring(), 50).await.unwrap();
+        // They come in any order.
+        received.sort_by_key(|queued| queued.id);
+        for queued in received {
             feed_mail::delete(&worker, queued.id).await.unwrap();
             mailbox.extend(queued.email);
         }
