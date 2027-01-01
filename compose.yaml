@@ -241,7 +241,7 @@ services:
     networks: [data, pool_web, pool_worker]
     mem_limit: 128m
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "feed_web", "-d", "feed"]
+      test: ["CMD", "health"]
       interval: 5s
       timeout: 3s
       retries: 10

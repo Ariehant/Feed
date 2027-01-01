@@ -1,13 +1,19 @@
-# PgBouncer as published, with newer libraries than its own image, and without a shell
-# or anything else that it does not use. What is copied must
-# be all that it needs from there: compare `ldd` when changing a version.
-FROM edoburu/pgbouncer:v1.26.2-p0@sha256:001ba8507c02529935f25116d7ca678b95a1112c7b1d8b682f6d986b8c76f28c AS upstream
+# PgBouncer without OpenSSL: the networks it is on do not leave the host, so nothing
+# here speaks TLS to it. Published images have OpenSSL, and its flaws.
+FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
+WORKDIR /src
+ADD --checksum=sha256:bc3c7241160cda1648d34a89bea317b2a0be5db0a276b4232b4a880d603956d7 https://github.com/pgbouncer/pgbouncer/releases/download/pgbouncer_1_26_2/pgbouncer-1.26.2.tar.gz ./
+# libevent is linked in, so its fixes come with a newer base image.
+RUN tar --extract --gzip --strip-components=1 --file pgbouncer-1.26.2.tar.gz \
+    && ./configure --without-openssl --without-cares \
+        LIBEVENT_CFLAGS=" " LIBEVENT_LIBS="-l:libevent_extra.a -l:libevent_core.a" \
+    && make pgbouncer \
+    && strip pgbouncer
+COPY health.rs ./
+RUN rustc --edition 2024 -C target-feature=+crt-static -C strip=symbols -D warnings health.rs
 
-FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
-COPY --from=upstream /usr/bin/pgbouncer /usr/bin/pg_isready /usr/bin/
-COPY --from=upstream /usr/lib/libevent-2.1.so.7 /usr/lib/libpq.so.5 /usr/lib/
-RUN ["/sbin/apk", "add", "--no-network", "libssl3", "zlib"]
-RUN ["/sbin/apk", "del", "--no-network", "alpine-baselayout", "alpine-release", "apk-tools", "busybox", "libc-utils"]
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
+COPY --from=build /src/pgbouncer /src/health /usr/bin/
 
 USER 65532:65532
 ENTRYPOINT ["/usr/bin/pgbouncer", "/etc/pgbouncer/pgbouncer.ini"]

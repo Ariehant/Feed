@@ -51,7 +51,7 @@ somebody else, which should happen before paying customers come.**
 | 20 | low | Database statements and containers had no limits | Timeouts per role, memory limits per container |
 | 21 | low | The console held Stripe's webhook secret, which it does not need | Taken away |
 | 22 | low | A release could be made from any commit, its images had no SBOM and no scan, and the README verified one image of seven | Only from the default branch; SBOM attached, scan in CI (see 23), `scripts/verify-release.sh` checks all |
-| 23 | low | The published images of Caddy, Meilisearch and PgBouncer had libraries with known flaws (OpenSSL, zlib, BusyBox, Go). The new scan found them | The same versions on other bases, without a shell where they need none. Caddy is built here, with current Go and libraries |
+| 23 | low | The published images of Caddy, Meilisearch and PgBouncer had libraries with known flaws (OpenSSL, zlib, BusyBox, Go). The new scan found them | The same versions on other bases, without a shell where they need none. Caddy is built here, with current Go and libraries, and so is PgBouncer, without OpenSSL, which it had no use for |
 
 No way was found into another tenant's data, and none to make the worker ask for an
 address inside.
@@ -70,6 +70,9 @@ address inside.
   worker can read anyway.
 - A server that answers 429 to one notification pauses all of them for ntfy, since they
   come from one address.
+- The scan fails on flaws for which the distribution has a fix. Others do not show: the
+  images based on Debian have an OpenSSL without the fix for CVE-2026-120664, for
+  example. Caddy has its own TLS in Go, and the app uses rustls.
 - A flood of connections, as opposed to requests, has to be stopped by the provider.
 
 ## Not covered

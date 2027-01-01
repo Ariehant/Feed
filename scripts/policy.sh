@@ -34,8 +34,9 @@ report "base images must be pinned by digest" "$(
 )"
 report "Dockerfiles must not name a syntax image, which would run unpinned code" \
     "$(search '^# *syntax *=' "${dockerfiles[@]}")"
-report "Dockerfiles must not fetch code at build time with curl, wget or ADD <url>" \
-    "$(search '\b(curl|wget)\b|^ADD +(--[^ ]+ +)*https?:' "${dockerfiles[@]}")"
+report "Dockerfiles must not fetch code at build time with curl, wget or ADD <url> without a checksum" \
+    "$(search '\b(curl|wget)\b|^ADD .*https?:' "${dockerfiles[@]}" |
+        grep -vE ':[0-9]+:ADD --checksum=sha256:[0-9a-f]{64} https://[^ ]+ [^ ]+$' || true)"
 
 mapfile -t composes < <(files 'compose*.yaml')
 report "compose images must be pinned by digest" \
