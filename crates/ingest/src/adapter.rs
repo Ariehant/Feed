@@ -9,7 +9,7 @@ use time::{Date, OffsetDateTime, format_description::well_known::Iso8601};
 use url::Url;
 
 use crate::{
-    limits::{MAX_ENTRIES, within_limits},
+    limits::{MAX_ENTRIES, decode, within_limits},
     text::Markup,
 };
 
@@ -43,10 +43,11 @@ impl Kind {
     /// # Errors
     /// If the document is too large or not in the expected format.
     pub fn parse(self, body: &[u8], base: Option<&Url>) -> Result<Document, ParseError> {
-        if !within_limits(body) {
+        let body = decode(body);
+        if !within_limits(&body) {
             return Err(ParseError::TooLarge);
         }
-        let document = self.adapter().parse(body, base)?;
+        let document = self.adapter().parse(&body, base)?;
         if document.entries.len() > MAX_ENTRIES {
             return Err(ParseError::TooLarge);
         }
@@ -84,6 +85,8 @@ pub struct Source {
 }
 
 const RSSHUB: &str = "rsshub://";
+/// Of a link. Longer ones do not fit into an index.
+pub const MAX_URL: usize = 2048;
 
 impl Source {
     /// # Errors
@@ -126,6 +129,15 @@ fn join_route(base: &Url, route: &str) -> Result<Url, UrlError> {
     if url.origin() != base.origin() || url.path() == "/" {
         return Err(UrlError::Invalid);
     }
+    // Routes that fetch whatever address they are given, which would go around
+    // the guard. They are off by default, but that is not ours to rely on.
+    let inner = url.path().strip_prefix(base.path().trim_end_matches('/'));
+    let inner = inner.and_then(|inner| inner.strip_prefix('/'));
+    let inner = inner.ok_or(UrlError::Invalid)?.trim_start_matches('/');
+    let first = inner.split('/').next().unwrap_or_default();
+    if first.eq_ignore_ascii_case("rsshub") || first.contains('%') {
+        return Err(UrlError::Invalid);
+    }
     Ok(url)
 }
 
@@ -163,6 +175,9 @@ pub enum ParseError {
     Format(String),
     #[error("the document has too many parts")]
     TooLarge,
+    /// A bug in a parser, but one that only this document sets off.
+    #[error("the parser crashed: {0}")]
+    Crashed(tokio::task::JoinError),
 }
 
 impl ParseError {
@@ -174,7 +189,7 @@ impl ParseError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
-            Self::Format(_) => "not_a_feed",
+            Self::Format(_) | Self::Crashed(_) => "not_a_feed",
             Self::TooLarge => "too_large",
         }
     }
@@ -184,13 +199,18 @@ trait Adapter: Sync {
     fn parse(&self, body: &[u8], base: Option<&Url>) -> Result<Document, ParseError>;
 }
 
-/// Only links a browser may safely follow. In particular not `javascript:`.
+/// Only links a browser may safely follow. In particular not `javascript:`. Nor
+/// one to the feed itself, which says nothing and may have a secret in it.
 fn web_link(href: &str, base: Option<&Url>) -> Option<Url> {
     let url = match base {
         Some(base) => base.join(href).ok()?,
         None => Url::parse(href).ok()?,
     };
-    (matches!(url.scheme(), "http" | "https") && url.as_str().len() <= 2048).then_some(url)
+    let page = |url: &Url| url[..url::Position::AfterQuery].to_owned();
+    if base.is_some_and(|base| page(base) == page(&url)) {
+        return None;
+    }
+    (matches!(url.scheme(), "http" | "https") && url.as_str().len() <= MAX_URL).then_some(url)
 }
 
 /// RSS, Atom and JSON Feed. The parser resolves only the five predefined XML

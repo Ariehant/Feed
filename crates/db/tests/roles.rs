@@ -117,6 +117,21 @@ async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
+async fn no_role_can_keep_the_database_busy_for_ever() {
+    for role in ["feed_web", "feed_worker", "feed_superadmin"] {
+        let limits: (i32, i32) = sqlx::query_as(
+            "SELECT extract(epoch FROM current_setting('statement_timeout')::interval)::int,
+                    extract(epoch FROM current_setting('idle_in_transaction_session_timeout')::interval)::int",
+        )
+        .fetch_one(&mut connect(role).await)
+        .await
+        .unwrap();
+        assert!(limits.0 > 0 && limits.1 > 0, "{role}: {limits:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
 async fn password_verifiers_and_migration_history_are_private() {
     for role in RUNTIME_ROLES {
         assert_denied(role, "SELECT * FROM pgbouncer.lookup('feed_web')").await;

@@ -83,7 +83,8 @@ struct Offers {
 pub struct Shop {
     stripe: Stripe,
     products: Products,
-    webhook_secret: SecretString,
+    /// Missing where no messages arrive.
+    webhook_secret: Option<SecretString>,
     /// Where people come back to.
     page: Url,
     with_tax: bool,
@@ -96,6 +97,19 @@ impl Shop {
     /// # Errors
     /// If there is a key, but another setting is missing or malformed.
     pub fn from_env(env: &Env, public_url: &Url) -> Result<Option<Self>, ConfigError> {
+        let Some(mut shop) = Self::without_messages(env, public_url)? else {
+            return Ok(None);
+        };
+        shop.webhook_secret = Some(env.secret("FEED_STRIPE_WEBHOOK_SECRET")?);
+        Ok(Some(shop))
+    }
+
+    /// For a process that gets no messages from Stripe, and so needs no secret to
+    /// check them with.
+    ///
+    /// # Errors
+    /// As [`from_env`](Self::from_env).
+    pub fn without_messages(env: &Env, public_url: &Url) -> Result<Option<Self>, ConfigError> {
         let Some(key) = env.optional_secret("FEED_STRIPE_KEY")? else {
             return Ok(None);
         };
@@ -104,7 +118,7 @@ impl Shop {
         Ok(Some(Self {
             stripe: Stripe::from_env(env, key)?,
             products: Products::from_env(env)?,
-            webhook_secret: env.secret("FEED_STRIPE_WEBHOOK_SECRET")?,
+            webhook_secret: None,
             page,
             with_tax: env.optional("FEED_STRIPE_TAX")?.unwrap_or(false),
             offers: Mutex::default(),
@@ -257,7 +271,10 @@ impl Shop {
         signature: &str,
         body: &[u8],
     ) -> Result<bool, BillingError> {
-        let secret = self.webhook_secret.expose_secret().as_bytes();
+        let Some(secret) = &self.webhook_secret else {
+            return Ok(false);
+        };
+        let secret = secret.expose_secret().as_bytes();
         let now = OffsetDateTime::now_utc().unix_timestamp();
         if !event::is_signed(secret, signature, body, now) {
             return Ok(false);

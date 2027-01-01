@@ -7,14 +7,14 @@ const NAMES = {
   "account.created": "Account created", "account.verified": "Email address confirmed", "account.password_reset": "Password changed",
   "account.provider_linked": "Provider connected", "account.session_ended": "Session ended", "account.all_sessions_ended": "Signed out everywhere",
   "sign_in.failed": "Sign-in failed", "sign_in.started": "Password accepted, waiting for the second factor", "sign_in.completed": "Signed in",
-  "second_factor.enabled": "Second factor turned on", "second_factor.disabled": "Second factor turned off", "second_factor.rejected": "Wrong code",
+  "second_factor.enabled": "Second factor turned on", "second_factor.disabled": "Second factor turned off", "second_factor.reset": "Second factor reset by the operator", "second_factor.rejected": "Wrong code",
   "team.invited": "Invitation sent", "team.joined": "Joined the team", "team.removed": "Member removed", "team.invitation_withdrawn": "Invitation withdrawn",
   "plan.changed": "Plan changed", "plan.status_changed": "Payment status changed", "policy.changed": "Keywords changed",
   "model.key_set": "Own model set", "model.key_removed": "Own model removed", "key.rotated": "Data key replaced",
-  "push.channel_set": "Push channel set up", "push.channel_removed": "Push channel removed", "push.email_on": "Email notifications on", "push.email_off": "Email notifications off",
+  "push.channel_set": "Push channel set up", "push.channel_removed": "Push channel removed", "push.schedule_changed": "Time of the digests changed", "push.email_on": "Email notifications on", "push.email_off": "Email notifications off",
   "source.added": "Source added", "source.added_several": "Sources added", "source.changed": "Source changed", "source.removed": "Source removed", "source.webhook_created": "Webhook created",
   "data.exported": "Data downloaded", "superadmin.granted": "Made superadmin", "superadmin.revoked": "No longer superadmin",
-  "console.opened": "Console opened", "console.code_rejected": "Wrong code for the console", "tenant.plan_set": "Plan set", "tenant.key_rotated": "Tenant's data key replaced",
+  "console.opened": "Console opened", "console.closed": "Console closed", "tenant.viewed": "Tenant looked at", "log.viewed": "Audit log looked at", "console.code_rejected": "Wrong code for the console", "tenant.plan_set": "Plan set", "tenant.key_rotated": "Tenant's data key replaced",
   "tenant.deleted": "Tenant deleted", "feed.taken_down": "Feed taken down", "feed.restored": "Feed restored", "classification.retried": "Classification tried again", "keys.rewrapped": "Keys re-wrapped",
 };
 export const BY = { operator: "Operator", system: "System", user: "Somebody" };

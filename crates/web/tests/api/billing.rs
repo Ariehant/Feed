@@ -435,7 +435,7 @@ async fn an_unpaid_plan_ends_in_steps_and_payment_restores_it() {
     );
     assert_eq!(browser.get("/api/feeds").await.body[0]["suspended"], false);
     browser
-        .post("/totp/setup", json!({}))
+        .post("/totp/setup", json!({ "password": PASSWORD }))
         .await
         .expect(StatusCode::OK);
     browser

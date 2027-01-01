@@ -113,7 +113,8 @@ impl Reach {
     }
 }
 
-/// Everything except the special-purpose blocks of the IANA registry.
+/// Everything except the special-purpose blocks of the IANA registry, and one
+/// address that a cloud uses like them.
 fn is_public_v4(ip: Ipv4Addr) -> bool {
     !matches!(
         ip.octets(),
@@ -121,6 +122,7 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
         | [100, 64..=127, ..]                   // carrier-grade NAT
         | [169, 254, ..]                        // link-local, cloud metadata
         | [172, 16..=31, ..]                    // private
+        | [168, 63, 129, 16]                    // public, but the host's own services on Azure
         | [192, 0, 0 | 2, _]                    // protocol assignments, documentation
         | [192, 88, 99, _]                      // 6to4 relays
         | [192, 168, ..]                        // private
@@ -225,6 +227,7 @@ mod tests {
             "198.18.0.0",
             "198.19.255.255",
             "198.51.100.1",
+            "168.63.129.16",
             "203.0.113.1",
             "224.0.0.1",
             "240.0.0.1",

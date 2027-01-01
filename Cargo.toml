@@ -13,6 +13,7 @@ feed-billing = { path = "crates/billing" }
 feed-classify = { path = "crates/classify" }
 feed-common = { path = "crates/common" }
 feed-db = { path = "crates/db" }
+encoding_rs = "0.8.35"
 feed-auth = { path = "crates/auth" }
 feed-crypto = { path = "crates/crypto" }
 feed-fetch = { path = "crates/fetch" }

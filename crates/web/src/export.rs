@@ -6,7 +6,7 @@ use axum::{
     Router,
     body::{Body, Bytes},
     extract::State,
-    http::{HeaderValue, header},
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -88,7 +88,16 @@ enum Part {
     Done,
 }
 
-async fn export(State(state): AppStateRef, Owner(session): Owner) -> Result<Response, ApiError> {
+async fn export(
+    State(state): AppStateRef,
+    Owner(session): Owner,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    // A link somewhere else must not put everything into a file on somebody's disk.
+    let from = headers.get("sec-fetch-site");
+    if from.is_some_and(|from| from != "same-origin" && from != "none") {
+        return Err(ApiError::Csrf);
+    }
     state.auth.count_export(&session).await?;
     let tenant = session.tenant_id;
     let mut tx = begin(&state, tenant).await?;

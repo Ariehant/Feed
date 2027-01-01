@@ -13,7 +13,7 @@ use crate::{
     Ingest, IngestError,
     adapter::{Document, Entry},
     item::Item,
-    queue::{self, Queue},
+    queue::{self, Queue, Received},
     store, warc,
 };
 
@@ -23,6 +23,10 @@ const FIRST_ITEMS: usize = 50;
 /// New entries handled in one go. Any others are left for the next.
 const BATCH: usize = 1000;
 const UPLOADS: usize = 8;
+/// What the pool takes from one feed in a day, whatever its subscribers' plans
+/// are. The text counts, which is about what the database stores.
+const ITEMS_A_DAY: i64 = 5000;
+const BYTES_A_DAY: i64 = 64 * 1024 * 1024;
 
 /// A document's new entries, uploaded and ready to be saved.
 pub(crate) struct Batch {
@@ -56,6 +60,7 @@ impl Ingest {
         response: Option<Fetched>,
         first: bool,
     ) -> Result<Batch, IngestError> {
+        self.check_budget(feed).await?;
         let mut keys = HashSet::new();
         let mut entries: Vec<([u8; 32], Entry)> = document
             .entries
@@ -101,6 +106,23 @@ impl Ingest {
         };
         self.upload(feed, &mut batch, response).await?;
         Ok(batch)
+    }
+
+    /// Checked before anything is uploaded. One batch may go over it.
+    async fn check_budget(&self, feed: Uuid) -> Result<(), IngestError> {
+        let used: Option<(i32, i64)> = sqlx::query_as(
+            "SELECT items_today, bytes_today FROM app.feeds
+             WHERE id = $1 AND counted_on = app.today()",
+        )
+        .bind(feed)
+        .fetch_optional(&self.pool)
+        .await?;
+        match used {
+            Some((items, bytes)) if i64::from(items) >= ITEMS_A_DAY || bytes >= BYTES_A_DAY => {
+                Err(IngestError::Budget)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Objects are written before the rows that name them, so no row ever names
@@ -154,6 +176,18 @@ impl Ingest {
         batch: &Batch,
     ) -> Result<usize, IngestError> {
         let items: Vec<&Item> = batch.entries.iter().map(|entry| &entry.item).collect();
+        let bytes: usize = items.iter().map(|item| item.body.len()).sum();
+        sqlx::query(
+            "UPDATE app.feeds SET counted_on = app.today(),
+                 items_today = CASE WHEN counted_on = app.today() THEN items_today ELSE 0 END + $2,
+                 bytes_today = CASE WHEN counted_on = app.today() THEN bytes_today ELSE 0 END + $3
+             WHERE id = $1",
+        )
+        .bind(feed)
+        .bind(i32::try_from(items.len()).unwrap_or(i32::MAX))
+        .bind(i64::try_from(bytes).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?;
         let ids = insert_items(tx, &items).await?;
         let mut keys: Vec<&[u8]> = Vec::new();
         let mut item_ids: Vec<Option<Uuid>> = Vec::new();
@@ -221,7 +255,8 @@ impl Ingest {
     /// # Errors
     /// If the database is unavailable. The delivery is then repeated later.
     pub async fn run_fanout_once(&self) -> Result<bool, IngestError> {
-        let Some((id, message)) = queue::receive(&self.pool, Queue::Fanout).await? else {
+        let Some(Received { id, message }) = queue::receive(&self.pool, Queue::Fanout).await?
+        else {
             return Ok(false);
         };
         let mut tx = self.pool.begin().await?;

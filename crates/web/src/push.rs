@@ -131,13 +131,14 @@ async fn set_email(
     Json(body): Json<Email>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    settings::set_email(&mut tx, session.user_id, body.on).await?;
-    let action = if body.on {
-        "push.email_on"
-    } else {
-        "push.email_off"
-    };
-    audit::record(&mut tx, action, session.actor(), json!({})).await?;
+    if settings::set_email(&mut tx, session.user_id, body.on).await? {
+        let action = if body.on {
+            "push.email_on"
+        } else {
+            "push.email_off"
+        };
+        audit::record(&mut tx, action, session.actor(), json!({})).await?;
+    }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -148,7 +149,10 @@ async fn set_schedule(
     Json(body): Json<NewSchedule>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    settings::set_schedule(&mut tx, &body.time_zone, body.hour).await?;
+    if settings::set_schedule(&mut tx, &body.time_zone, body.hour).await? {
+        let details = json!({ "time_zone": body.time_zone, "hour": body.hour });
+        audit::record(&mut tx, "push.schedule_changed", session.actor(), details).await?;
+    }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

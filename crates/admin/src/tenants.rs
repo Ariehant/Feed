@@ -16,7 +16,10 @@ use sqlx::{AssertSqlSafe, FromRow};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Console, access::Operator};
+use crate::{
+    Console,
+    access::{Operator, record},
+};
 
 const PAGE: i64 = 50;
 
@@ -134,12 +137,15 @@ async fn find(console: &Console, id: Uuid) -> Result<Tenant, ApiError> {
         .ok_or(ApiError::NotFound)
 }
 
+/// Everything about one tenant. Looking is recorded too: these are people's
+/// addresses.
 pub async fn detail(
     State(console): State<Arc<Console>>,
-    _: Operator,
+    Operator(session): Operator,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Detail>, ApiError> {
     let tenant = find(&console, id).await?;
+    record(&console, &session, "tenant.viewed", json!({ "tenant": id })).await?;
     let more = sqlx::query_as(
         "SELECT (SELECT count(*) FROM app.subscriptions s
                  WHERE s.tenant_id = t.id AND s.suspended) AS sources_suspended,

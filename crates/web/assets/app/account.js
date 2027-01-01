@@ -82,16 +82,15 @@ function sent(node, title, address, purpose) {
   node.querySelector("h1").focus();
 }
 
-export async function verifyEmail() {
+export function verifyEmail({ enter }) {
   const token = linkToken();
-  try {
-    await api("POST", "/api/auth/verify-email", { token: token ?? "" });
-  } catch (error) {
-    return page("This did not work", h("p", {}, error.message),
-      h("p", { class: "quiet" }, h("a", { href: "/login" }, "Sign in"), " · ", h("a", { href: "/signup" }, "Sign up again")));
-  }
-  return page("Address confirmed", h("p", {}, "Your account is ready."),
-    h("a", { class: "button primary wide", href: "/login" }, "Sign in"));
+  return page("Confirm your address",
+    h("p", {}, "Enter the password that you chose when you signed up."),
+    form(async (values) => {
+      await api("POST", "/api/auth/verify-email", { token: token ?? "", password: values.password });
+      await enter();
+    }, password(false), submit("Finish")),
+    h("p", { class: "quiet" }, "Forgot it, or did not sign up yourself? ", h("a", { href: "/signup" }, "Sign up again")));
 }
 
 export function forgotPassword() {

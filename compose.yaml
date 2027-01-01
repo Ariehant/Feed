@@ -28,6 +28,7 @@ services:
     ports: ["${FEED_HTTPS_PORT:-443}:443"]
     volumes: ["caddy-data:/data", "caddy-config:/config"]
     networks: [public, frontend, console]
+    mem_limit: 512m
     depends_on:
       web: { condition: service_healthy }
 
@@ -67,8 +68,10 @@ services:
       - oauth_google_secret
       - stripe_key
       - stripe_webhook_secret
-    # egress: the breached-password list, the OAuth providers and Stripe.
-    networks: [frontend, pool, search, egress]
+    # egress_web: the breached-password list, the OAuth providers and Stripe.
+    networks: [frontend, pool_web, search_web, egress_web]
+    # Four passwords hashed at a time take 256 MiB.
+    mem_limit: 768m
     depends_on: &needs-schema
       migrate: { condition: service_completed_successfully }
       pgbouncer: { condition: service_healthy }
@@ -78,6 +81,8 @@ services:
     build: { context: ., target: worker }
     # Hostile feeds take it to about 90 MiB.
     mem_limit: 256m
+    # When there is not enough for all, whoever waits for a page comes first.
+    cpu_shares: 512
     environment:
       <<: *db-env
       FEED_BIND: 127.0.0.1:8080
@@ -136,7 +141,7 @@ services:
       - model_client_cert
       - model_ca
       - stripe_read_key
-    networks: [pool, search, egress]
+    networks: [pool_worker, search_worker, egress_worker]
     depends_on: *needs-schema
 
   migrate:
@@ -150,6 +155,7 @@ services:
       FEED_DB_PASSWORD_FILE: /run/secrets/db_migrator_password
     secrets: [db_migrator_password]
     networks: [data]
+    mem_limit: 256m
     depends_on:
       postgres: { condition: service_healthy }
 
@@ -159,6 +165,7 @@ services:
     <<: *hardened
     build: deploy/search
     mem_limit: 1g
+    cpu_shares: 512
     tmpfs: ["/tmp"]
     environment:
       MEILI_ENV: production
@@ -170,7 +177,7 @@ services:
       MEILI_MAX_INDEXING_THREADS: 2
     volumes: ["search-data:/meili_data"]
     secrets: [search_master_key]
-    networks: [search]
+    networks: [search_web, search_worker]
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7700/health"]
       interval: 5s
@@ -197,10 +204,10 @@ services:
       FEED_STRIPE_PRODUCT_PRO: ${FEED_STRIPE_PRODUCT_PRO:-}
       FEED_STRIPE_PRODUCT_TEAM: ${FEED_STRIPE_PRODUCT_TEAM:-}
       FEED_STRIPE_KEY_FILE: /run/secrets/stripe_key
-      FEED_STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/stripe_webhook_secret
-    secrets: [db_superadmin_password, kek, stripe_key, stripe_webhook_secret]
-    # egress: Stripe.
-    networks: [console, data, egress]
+    secrets: [db_superadmin_password, kek, stripe_key]
+    # egress_console: Stripe.
+    networks: [console, data, egress_console]
+    mem_limit: 256m
     healthcheck:
       test: ["CMD", "/feed-admin", "healthcheck"]
       interval: 5s
@@ -223,6 +230,7 @@ services:
       FEED_KEK_FILE: /run/secrets/kek
     secrets: [db_superadmin_password, kek]
     networks: [data]
+    mem_limit: 256m
     depends_on: { postgres: { condition: service_healthy } }
 
   pgbouncer:
@@ -233,7 +241,8 @@ services:
     command: []
     volumes: ["./deploy/pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro"]
     secrets: [pgbouncer_userlist]
-    networks: [data, pool]
+    networks: [data, pool_web, pool_worker]
+    mem_limit: 128m
     healthcheck:
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "feed_web", "-d", "feed"]
       interval: 5s
@@ -259,6 +268,7 @@ services:
       - db_superadmin_password
       - db_pgbouncer_password
     networks: [data]
+    mem_limit: ${FEED_POSTGRES_MEMORY:-2g}
     healthcheck:
       # Over TCP: during first-time setup the server only listens on its socket.
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
@@ -266,14 +276,21 @@ services:
       timeout: 3s
       retries: 30
 
+# No network has both web and worker on it, or web and console: whoever takes over
+# one of them, above all the worker, which reads what strangers write, finds only
+# what it needs itself.
 networks:
   public:
-  egress:
+  egress_web:
+  egress_worker:
+  egress_console:
   frontend: { internal: true }
   console: { internal: true }
-  pool: { internal: true }
+  pool_web: { internal: true }
+  pool_worker: { internal: true }
   data: { internal: true }
-  search: { internal: true }
+  search_web: { internal: true }
+  search_worker: { internal: true }
 
 volumes:
   caddy-data:

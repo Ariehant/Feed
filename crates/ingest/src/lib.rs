@@ -48,9 +48,42 @@ pub enum IngestError {
     Task(#[from] tokio::task::JoinError),
     #[error("took too long")]
     Timeout,
+    /// The tenant's pushed documents arrive faster than they can be processed.
+    #[error("too many pushed documents are waiting")]
+    Backlog,
+    /// The feed brought as much today as a feed may.
+    #[error("the feed's limit for today is reached")]
+    Budget,
     /// Another worker took over because this one was too slow.
     #[error("the lease on the feed was lost")]
     LeaseLost,
+}
+
+impl IngestError {
+    /// Whether it will happen again, because it is about what was to be saved and
+    /// not about what it is saved to.
+    fn is_permanent(&self) -> bool {
+        match self {
+            Self::Task(error) => error.is_panic(),
+            Self::Encoding(_) => true,
+            // Data that does not fit its type, a constraint or an index.
+            Self::Database(sqlx::Error::Database(error)) => error
+                .code()
+                .is_some_and(|code| ["22", "23", "54"].contains(&&code[..2])),
+            _ => false,
+        }
+    }
+}
+
+/// What a parser made of a document, run on a thread of its own.
+fn parsed<T>(
+    result: Result<Result<T, adapter::ParseError>, tokio::task::JoinError>,
+) -> Result<Result<T, adapter::ParseError>, IngestError> {
+    match result {
+        Ok(result) => Ok(result),
+        Err(error) if error.is_panic() => Ok(Err(adapter::ParseError::Crashed(error))),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The worker's side of the pool.

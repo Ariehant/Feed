@@ -2,8 +2,8 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M7** (accounts, tenancy, encryption, fetch pool, classification, UI,
-billing, onboarding, push, operator's console, audit log). People can sign up, pick starter packs or import their
+Status: **M8** (accounts, tenancy, encryption, fetch pool, classification, UI,
+billing, onboarding, push, operator's console, audit log, hardening). People can sign up, pick starter packs or import their
 feeds, work through what arrives, sorted into four priorities, alone or as a team,
 be notified of what is urgent, and order a bigger plan.
 
@@ -29,7 +29,8 @@ be notified of what is urgent, and order a bigger plan.
 | `crates/testing` | Support for integration tests |
 | `crates/ffi` | libsodium binding; the only crate where `unsafe` and C are allowed |
 | `deploy/` | Postgres (with pgmq), pgBouncer, Caddy, Meilisearch and a local object store |
-| `scripts/e2e` | Tests of the UI in a real browser |
+| `scripts/e2e` | Tests of the UI in a real browser, and attacks on the running stack |
+| `docs/` | [What the penetration test found](docs/pen-test.md), and [what to do after a breach](docs/breach-runbook.md) |
 
 ## Run it
 
@@ -58,7 +59,8 @@ classified until you [connect a model](#connecting-a-model).
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
 | `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the console, the audit log, search, the fetch pool, classification, billing and push, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI and the console in a browser, key rotation, a takedown, a changed audit log, secret leaks |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, who reaches whom, attacks from outside, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI and the console in a browser, rotation of keys and passwords, a takedown, a changed audit log, secret leaks |
+| `scripts/scan-images.sh` | Known flaws in the images that the smoke test built |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
@@ -91,18 +93,36 @@ Everything is under `/api/auth`, takes and returns JSON, and reports failures as
 | Endpoint | Body |
 | --- | --- |
 | `POST /signup`, `POST /login` | `email`, `password` |
-| `POST /verify-email` | `token` |
+| `POST /verify-email` | `token`, and the `password` that was chosen; signs in |
 | `POST /login/totp` | `code` (from the app, or a recovery code) |
 | `POST /password/forgot` | `email` |
 | `POST /password/reset` | `token`, `password` |
 | `POST /accept-invitation` | `token`, `password` |
 | `POST /logout`, `GET /me` | |
 | `GET /sessions`, `DELETE /sessions`, `DELETE /sessions/{id}` | |
-| `POST /totp/setup`, `POST /totp/enable`, `POST /totp/disable` | `code`, except for setup |
+| `POST /totp/setup` | `password`, if the account has one |
+| `POST /totp/enable`, `POST /totp/disable` | `code` |
 | `GET /providers` | the OAuth providers that are set up |
 | `GET /oauth/{github,google}/start` | navigate the browser there |
 
-Sessions end after 12 idle hours or 7 days. Signup and reset requests answer the
+### Limits
+
+Above them, the answer is 429 with `retry-after` and `{"error": "throttled"}`.
+
+| For | Limit |
+| --- | --- |
+| all requests of an address, and of a tenant | 50 a second, 500 at once |
+| changes by a tenant | 30 a minute, 200 at once |
+| passwords to check, per address | 30 a minute |
+| failed sign-ins per account and per address, second factors, mail | a few, then a wait that doubles |
+
+An IPv6 address counts as its /64. A browser that has signed in to an account before is
+counted apart, so nobody can lock out its owner by guessing. The first three are counted
+in memory: with a second web process, each would count on its own.
+
+### Sessions
+
+Sessions end after 12 idle hours or 7 days. An app that is only left open is idle. Signup and reset requests answer the
 same whether or not the address is known. If the breached-password service is
 down, passwords are accepted unchecked and a warning is logged.
 
@@ -235,8 +255,11 @@ Only `http` and `https` on ports 80 and 443, at public addresses. The check runs
 inside name resolution, so the address that was checked is the one connected to,
 and it is repeated for each of at most 5 redirects. Bodies are limited to 8 MiB,
 both compressed and decompressed. A document may have 5000 entries and 100,000
-elements; `crates/ingest/src/limits.rs` counts them before it is parsed. Fetch
-user-supplied URLs only through `feed-fetch`.
+elements; `crates/ingest/src/limits.rs` turns it into UTF-8 and counts them before it is
+parsed. Fetch user-supplied URLs only through `feed-fetch`.
+
+A feed may bring 5000 entries and 64 MiB of text a day; the rest follows the next day.
+Of each tenant at most 50 pushed documents may wait: then the sender gets a 429.
 
 ## Classification
 
@@ -453,11 +476,16 @@ and unseal it into memory at deployment:
 ```sh
 tar -C secrets -c . | age -r "$RECIPIENT" -o feed-secrets.age     # seal, once
 install -d -m 0700 /run/feed-secrets                              # /run is tmpfs
+sha256sum --check feed-secrets.sha256                             # see below
 age -d -i "$IDENTITY" feed-secrets.age | tar -x -C /run/feed-secrets
 export FEED_SECRETS_DIR=/run/feed-secrets
 ```
 
-Do not commit the sealed file, and do not keep the identity next to it.
+Do not commit the sealed file, and do not keep the identity next to it. Whoever knows the
+recipient can seal a file of their own, so after sealing keep
+`sha256sum feed-secrets.age >feed-secrets.sha256` where only you can write, and compare.
+
+`scripts/rotate-db-passwords.sh` gives all database roles new passwords.
 
 ### Object storage
 
@@ -496,7 +524,7 @@ deletes it in steps, with the items, sources and stored originals that nobody el
 ## Console
 
 `/admin` shows tenants and what they use, the health of all feeds, items that the model
-could not classify, all audit logs, and the state of the keys. There, tenants get plans
+could not classify, all audit logs, and the state of the keys. Looking at a tenant or a log is recorded, too, in the operator's log. There, tenants get plans
 and new keys and are deleted, and feeds are taken down: one that was ends for everybody,
 what it brought is deleted, and nobody can add its address again until it is restored.
 Another address of the same content is another feed.
@@ -508,10 +536,15 @@ It is a process of its own, and getting in takes all of this:
    can hide the real one behind its own gateway; then every visitor looks the same, and
    you must allow addresses in your firewall or a VPN instead of here. Check from
    outside that the page is missing before you rely on it.
-2. A session of a superadmin with a second factor.
+2. A session of a superadmin with a second factor, which must be on already.
    `docker compose run --rm admin grant-superadmin <email>` promotes a verified user, and
    `revoke-superadmin` takes that back. Both end all of their sessions.
-3. A fresh code of the second factor, once an hour.
+3. A fresh code of the second factor, once an hour. The browser then gets a cookie that
+   only the console sees, so that a stolen session alone does not do.
+
+Somebody who lost their second factor and the recovery codes gets in again after
+`docker compose run --rm admin reset-second-factor <email>`. Be sure who is asking. A
+superadmin has to be made an ordinary user for it first.
 
 Each address gets 120 requests a minute there.
 
@@ -520,7 +553,8 @@ Each address gets 120 requests a minute there.
 `app.audit_log` has who did what, when and from where: sign-ins and failed ones, second
 factors, the team, plans, policies, sources, channels, keys and exports. Owners see their
 tenant's in the app and with `GET /api/audit?before=<seq>`. What happens in the console
-is in a log of the operator's own, and if it concerns a tenant, in theirs as well.
+is in a log of the operator's own, and if it changes something for a tenant, in theirs as
+well.
 
 - Each tenant's entries are numbered without a gap, and each holds a SHA-256 over itself
   and the one before. No role can change or delete an entry, except that a tenant's log
@@ -543,25 +577,48 @@ is in a log of the operator's own, and if it concerns a tenant, in theirs as wel
 - `deploy/postgres/initdb` runs only on an empty data directory. A role change
   also needs to be applied by hand to existing databases.
 
+- Statements and idle transactions are cut off: after 15 and 30 seconds for
+  `feed_web`, later for the others. `feed_migrator` may take its time.
+
+## The host
+
+- **Networks.** In `compose.yaml` each pair of services that talk shares a network, and
+  no others can reach each other. A new service gets its own.
+- **Firewall.** `feed-fetch` refuses addresses inside, but if somebody takes over the
+  worker itself, only the host is in the way. Keep containers from the cloud's metadata
+  service, and from anything else in your private network except the model:
+
+  ```sh
+  iptables  -I DOCKER-USER -d 169.254.0.0/16 -j REJECT
+  iptables  -I DOCKER-USER -d 168.63.129.16 -j REJECT
+  ip6tables -I DOCKER-USER -d fd00:ec2::254 -j REJECT
+  ```
+
+  Make these survive a restart, for example with `iptables-persistent`. On AWS also
+  require IMDSv2 with a hop limit of 1.
+- **Visitors' addresses** are what limits and `FEED_ADMIN_ALLOW` go by. Production turns
+  on IPv6 for the network `public`, since otherwise all visitors with IPv6 share one
+  address of Docker's. After the first start, sign in over IPv4 and over IPv6 and look
+  under Sessions whether your real address is there.
+- **Slow and large requests** end in Caddy: 10 seconds for the headers, 30 for the body,
+  at most 2 MB. Floods of connections have to be stopped by the provider.
+- **Memory** is limited for each container. `FEED_POSTGRES_MEMORY` is 2 GiB by default.
+- **Disks** of the server have to be encrypted (LUKS).
+
 ## Release
 
-Pushing a `v*` tag runs CI, pushes images to GHCR, signs each digest with cosign
-and attaches a CycloneDX SBOM per binary to the GitHub release. Keyless signing
+Pushing a `v*` tag for a commit on the default branch runs CI, pushes images to GHCR with
+an SBOM of each attached, signs each digest with cosign and attaches a CycloneDX SBOM per
+binary to the GitHub release. Keyless signing
 records the repository name in the public Rekor log.
 
-Verify a digest before deploying it:
+Set the `FEED_*_IMAGE` digests listed in `.env.example`, and
+`COMPOSE_FILE=compose.yaml:compose.prod.yaml`, in `.env`. Then:
 
 ```sh
-cosign verify ghcr.io/ariehant/feed-web@sha256:... \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-  --certificate-identity-regexp '^https://github.com/[Aa]riehant/[Ff]eed/\.github/workflows/release\.yml@refs/tags/v'
+scripts/verify-release.sh    # digests only, and each signed by the release workflow
+docker compose up -d
 ```
 
-Then set the `FEED_*_IMAGE` digests listed in `.env.example` and run:
-
-```sh
-docker compose -f compose.yaml -f compose.prod.yaml up -d
-```
-
-Naming the files matters: a plain `docker compose` would add the local mail
-catcher from `compose.override.yaml`.
+`COMPOSE_FILE` matters: without it, `docker compose` would add the local mail catcher
+from `compose.override.yaml`.

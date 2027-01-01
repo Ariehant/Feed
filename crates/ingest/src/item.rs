@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 use url::Url;
 
 use crate::{
-    adapter::Entry,
+    adapter::{Entry, MAX_URL},
     text::{Fingerprint, MAX_BODY_CHARS},
 };
 
@@ -32,6 +32,10 @@ pub struct Item {
 
 impl From<Entry> for Item {
     fn from(entry: Entry) -> Self {
+        // Anything else is a mistake, and some years do not fit into the database.
+        let published_at = entry
+            .published_at
+            .filter(|at| (1970..=9000).contains(&at.year()));
         let raw = entry.body.as_str();
         let raw_hash = (!raw.is_empty()).then(|| blake3::hash(raw.as_bytes()));
         let title = entry.title.to_title();
@@ -48,9 +52,7 @@ impl From<Entry> for Item {
         add(Some(title.as_bytes()));
         add(Some(body.as_bytes()));
         add(raw_hash.as_ref().map(|hash| hash.as_bytes().as_slice()));
-        let published = entry
-            .published_at
-            .map(|at| at.unix_timestamp().to_le_bytes());
+        let published = published_at.map(|at| at.unix_timestamp().to_le_bytes());
         add(published.as_ref().map(<[u8; 8]>::as_slice));
         Self {
             content_hash: hasher.finalize().into(),
@@ -63,7 +65,7 @@ impl From<Entry> for Item {
             raw: match entry.body {
                 crate::text::Markup::Html(raw) | crate::text::Markup::Text(raw) => raw,
             },
-            published_at: entry.published_at,
+            published_at,
         }
     }
 }
@@ -99,7 +101,8 @@ fn canonical(url: &Url) -> Option<String> {
         return None;
     }
     url.set_path(&path);
-    Some(url.into())
+    // Spelling the query out can make it three times as long.
+    Some(url.into()).filter(|url: &String| url.len() <= MAX_URL)
 }
 
 #[cfg(test)]

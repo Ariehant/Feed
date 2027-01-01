@@ -236,6 +236,7 @@ impl Pusher {
             enqueued_at,
             message,
         } = queued;
+        let tenant = message["tenant"].as_str().map(ToOwned::to_owned);
         let result = match serde_json::from_value::<Job>(message) {
             Ok(job) => {
                 let age = OffsetDateTime::now_utc() - enqueued_at;
@@ -246,10 +247,10 @@ impl Pusher {
         if let Err(error) = result {
             if error.is_transient() {
                 // It comes back by itself.
-                tracing::warn!(id, %error, "notification postponed");
+                tracing::warn!(id, tenant, %error, "notification postponed");
                 return;
             }
-            tracing::error!(id, %error, "notification dropped");
+            tracing::error!(id, tenant, %error, "notification dropped");
             if let Err(error) = delete(&self.pool, id).await {
                 tracing::warn!(id, %error, "it will be dropped again");
             }

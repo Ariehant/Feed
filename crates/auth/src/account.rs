@@ -13,10 +13,14 @@ use serde_json::json;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{Auth, AuthError, Client, normalise_email, password, session, throttle};
+use crate::{
+    Auth, AuthError, Client, normalise_email, password,
+    session::{self, SignedIn},
+    throttle,
+};
 
 /// Longer than the database work of any branch, so its duration tells nothing.
-const RESPONSE_FLOOR: Duration = Duration::from_millis(400);
+pub(crate) const RESPONSE_FLOOR: Duration = Duration::from_millis(400);
 
 impl Auth {
     /// Starts an account. It becomes usable through the emailed link.
@@ -92,9 +96,9 @@ impl Auth {
                 to: email.to_owned(),
                 subject: "Confirm your email address".to_owned(),
                 body: format!(
-                    "Open this link within 24 hours to confirm your address and finish \
-                     signing up:\n\n{}\n\nIf you did not sign up, do not open it. Nothing \
-                     happens without it.\n",
+                    "Open this link within 24 hours, and enter the password that you chose, \
+                     to finish signing up:\n\n{}\n\nIf you did not sign up, ignore this \
+                     message.\n",
                     self.link("/verify-email", token.as_str())
                 ),
             }
@@ -141,12 +145,26 @@ impl Auth {
         Ok((tx, user))
     }
 
-    /// Completes a signup: verifies the address and activates the password that
-    /// was chosen along with this particular link.
+    /// Completes a signup: verifies the address, activates the password that was
+    /// chosen along with this particular link, and signs in.
+    ///
+    /// Whoever opens the link must know that password. Otherwise, somebody could
+    /// sign up with an address of somebody else, and it would be enough if that
+    /// person opened the wrong one of two mails that look the same.
     ///
     /// # Errors
-    /// [`AuthError::Token`] if the link is unknown, used or expired.
-    pub async fn verify_email(&self, token: &str, client: &Client) -> Result<(), AuthError> {
+    /// [`AuthError::Token`] if the link is unknown, used or expired, or
+    /// [`AuthError::Credentials`] for the password, which leaves it usable.
+    pub async fn verify_email(
+        &self,
+        token: &str,
+        password: &SecretString,
+        client: &Client,
+    ) -> Result<SignedIn, AuthError> {
+        let chosen = self.check_link(token, "verify_email").await?;
+        if !self.hasher.verify(password, chosen.as_deref()).await? {
+            return Err(AuthError::Credentials);
+        }
         let (mut tx, user, hash) = self.consume_token(token, "verify_email").await?;
         let updated = sqlx::query(
             "UPDATE app.users SET verified_at = now(), argon2_hash = $1
@@ -168,8 +186,10 @@ impl Auth {
             json!({}),
         )
         .await?;
+        let mut signed_in = session::start_session(&mut tx, user, client, "password").await?;
+        signed_in.device = Some(self.mark_device(&mut tx, user).await?);
         tx.commit().await?;
-        Ok(())
+        Ok(signed_in)
     }
 
     /// Mails a reset link, if the address has a verified account.
@@ -231,14 +251,7 @@ impl Auth {
         password: &SecretString,
         client: &Client,
     ) -> Result<(), AuthError> {
-        // Hashing is expensive, so it is not done for callers without a link.
-        let known: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_token($1)")
-            .bind(hash_credential(token))
-            .fetch_one(&self.pool)
-            .await?;
-        if known.is_none() {
-            return Err(AuthError::Token);
-        }
+        self.check_link(token, "reset_password").await?;
         password::check_policy(&self.http, &self.breaches, password).await?;
         let hash = self.hasher.hash(password).await?;
 
@@ -252,8 +265,34 @@ impl Auth {
         session::delete_sessions(&mut tx, user, None).await?;
         let by = client.acting_as(user);
         audit::record(&mut tx, "account.password_reset", by, json!({})).await?;
+        let what = "Your password was changed through a link that we sent to this address.";
+        self.tell_owner(&mut tx, user, "Your password was changed", what)
+            .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Hashing is expensive, so it is not done for callers without a live link, nor
+    /// again and again for the same one. Returns the pending password hash.
+    async fn check_link(&self, token: &str, purpose: &str) -> Result<Option<String>, AuthError> {
+        let hash = hash_credential(token);
+        let tenant: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_token($1)")
+            .bind(hash)
+            .fetch_one(&self.pool)
+            .await?;
+        let mut tx = TenantTx::begin(&self.pool, tenant.ok_or(AuthError::Token)?).await?;
+        let pending: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT pending_argon2_hash FROM app.auth_tokens
+             WHERE token_hash = $1 AND purpose = $2 AND expires_at > now()",
+        )
+        .bind(hash)
+        .bind(purpose)
+        .fetch_optional(&mut *tx)
+        .await?;
+        drop(tx);
+        let pending = pending.ok_or(AuthError::Token)?;
+        throttle::LINK.attempt(&self.pool, token).await?;
+        Ok(pending)
     }
 
     /// Deletes a live token, and returns the open transaction, the user and the
@@ -285,7 +324,11 @@ impl Auth {
     async fn throttle_mail(&self, email: &str, client: &Client) -> Result<(), AuthError> {
         let ip = throttle::ip_subject(client.ip);
         throttle::MAIL_IP.attempt(&self.pool, &ip).await?;
-        throttle::MAIL_EMAIL.attempt(&self.pool, email).await
+        let device = self.known_device(email, client).await?;
+        throttle::MAIL
+            .attempt(&self.pool, email, &ip, device)
+            .await?;
+        Ok(())
     }
 }
 

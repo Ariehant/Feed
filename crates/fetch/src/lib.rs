@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     num::NonZeroU32,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::Bytes;
@@ -30,6 +30,10 @@ const MAX_REDIRECTS: usize = 5;
 /// For one fetch, redirects included.
 const DEADLINE: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A large body has to arrive within this time once it has its permit, not
+/// counting what our own limits take. Otherwise two slow servers could keep
+/// everybody else's large feeds waiting.
+const LARGE_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Bodies up to this size are read freely. For anything larger a fetch must
 /// hold one of a few permits, so many large feeds cannot exhaust memory. The
@@ -282,7 +286,19 @@ impl Fetcher {
 
         let mut received = 0;
         let mut permit = None;
-        while let Some(chunk) = response.chunk().await? {
+        let mut left = LARGE_DEADLINE;
+        loop {
+            let chunk = if permit.is_none() {
+                response.chunk().await?
+            } else {
+                let since = Instant::now();
+                let chunk = tokio::time::timeout(left, response.chunk())
+                    .await
+                    .map_err(|_| FetchError::Timeout)??;
+                left = left.saturating_sub(since.elapsed());
+                chunk
+            };
+            let Some(chunk) = chunk else { break };
             received += chunk.len();
             if received > MAX_BODY {
                 return Err(FetchError::TooLarge);

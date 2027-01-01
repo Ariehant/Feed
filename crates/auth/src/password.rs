@@ -18,6 +18,8 @@ const MIN_CHARS: usize = 12;
 const MAX_BYTES: usize = 1024;
 /// Each hash needs 64 MiB, so concurrency is what bounds memory use.
 const MAX_CONCURRENT: usize = 4;
+/// Whoever would have to wait longer than this is told to come back.
+const MAX_WAIT: Duration = Duration::from_secs(5);
 
 /// Argon2id with m = 64 MiB, t = 3, p = 4.
 #[derive(Clone)]
@@ -85,9 +87,9 @@ impl Hasher {
         &self,
         work: impl FnOnce(&Argon2<'static>) -> T + Send + 'static,
     ) -> Result<T, AuthError> {
-        let slot = Arc::clone(&self.slots)
-            .acquire_owned()
+        let slot = tokio::time::timeout(MAX_WAIT, Arc::clone(&self.slots).acquire_owned())
             .await
+            .map_err(|_| AuthError::Busy)?
             .map_err(|error| AuthError::Internal(error.into()))?;
         let argon2 = self.argon2.clone();
         Ok(tokio::task::spawn_blocking(move || {

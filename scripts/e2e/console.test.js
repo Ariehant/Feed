@@ -1,4 +1,5 @@
-// The operator's console. E2E_EMAIL is a superadmin without a second factor.
+// The operator's console. E2E_EMAIL is a superadmin, E2E_TOTP is the secret of the
+// second factor, and E2E_RECOVERY a recovery code.
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -11,7 +12,7 @@ const email = `leaving-${randomBytes(4).toString("hex")}@example.com`;
 describe("the console", () => {
   let browser;
   let page;
-  let secret;
+  const secret = process.env.E2E_TOTP;
   const all = [];
   const open = async (options) => {
     const one = await visitor(browser, options);
@@ -32,7 +33,8 @@ describe("the console", () => {
     await other.getByLabel("New password").fill(password);
     await other.getByRole("button", { name: "Create account" }).click();
     await other.goto(await mailedLink(email, "Confirm your email address"));
-    await signIn(other, { email, password });
+    await other.getByLabel("Password").fill(password);
+    await other.getByRole("button", { name: "Finish" }).click();
     await other.waitForURL("/app/welcome");
     await call(other, "POST", "/api/feeds", { url: "http://feeds.example.com/feed.xml" });
     const reply = await other.goto("/admin");
@@ -44,19 +46,12 @@ describe("the console", () => {
     await page.goto("/admin");
     await page.getByRole("link", { name: "Sign in" }).click();
     await signIn(page, OWNER);
-    await page.getByRole("button", { name: "Set up" }).waitFor();
-    await page.goto("/admin");
-    await page.getByRole("heading", { name: "Second factor needed" }).waitFor();
-    await page.getByRole("link", { name: "Settings" }).click();
-    await page.getByRole("button", { name: "Set up" }).click();
-    secret = await page.locator(".secret code").textContent();
-    const code = totp(secret);
-    await page.getByLabel("Code", { exact: true }).fill(code);
-    await page.getByRole("button", { name: "Turn on" }).click();
-    await page.getByRole("button", { name: "I stored them" }).click();
+    await page.getByLabel("Code", { exact: true }).fill(process.env.E2E_RECOVERY);
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.waitForURL("/app");
 
     await page.goto("/admin");
-    await page.getByLabel("Code").fill(code);
+    await page.getByLabel("Code").fill("000000");
     await page.getByRole("button", { name: "Open" }).click();
     await page.getByRole("alert").getByText("Wrong code").waitFor();
     // Clocks may be half a minute off.

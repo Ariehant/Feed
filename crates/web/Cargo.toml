@@ -21,6 +21,7 @@ feed-ingest.workspace = true
 feed-push.workspace = true
 feed-search.workspace = true
 futures-util.workspace = true
+governor.workspace = true
 qrcode.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true

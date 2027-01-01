@@ -70,9 +70,10 @@ function secondFactor(me, reloadMe) {
       }, code("Code, to turn it off"), h("button", { class: "danger" }, "Turn off")));
     return card;
   }
+  // Asked for again, so that nobody else can do this with a browser left open.
   show(h("p", {}, "Off. With it, a stolen password alone is worth nothing."),
-    button("Set up", async () => {
-      const setup = await api("POST", "/api/auth/totp/setup", {});
+    form(async (values) => {
+      const setup = await api("POST", "/api/auth/totp/setup", { password: values.password ?? "" });
       show(h("p", {}, "Scan this with an authenticator app, then enter the code it shows."),
         qr(setup, "QR code with the key below"),
         secret("Key", setup.secret),
@@ -84,7 +85,9 @@ function secondFactor(me, reloadMe) {
               button("I stored them", reloadMe, { class: "primary" })));
         }, code("Code"), h("button", { class: "primary" }, "Turn on")));
       card.querySelector("input").focus();
-    }, { class: "primary" }));
+    },
+    me.has_password && field({ label: "Your password", name: "password", type: "password", autocomplete: "current-password", required: true }),
+    h("button", { class: "primary" }, "Set up")));
   return card;
 }
 

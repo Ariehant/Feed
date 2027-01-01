@@ -40,6 +40,7 @@ use feed_push::NtfyServer;
 use feed_search::Search;
 use feed_testing::{connect, key_ring, pool, search_env};
 use feed_web::AppState;
+use futures_util::{StreamExt, stream};
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -138,6 +139,7 @@ impl Server {
             search: Search::from_env(search).unwrap(),
             ntfy: NtfyServer::from_env(&Env::from_fn(|_| None)).unwrap(),
             shop: Shop::from_env(&stripe.env(), &public_url).unwrap(),
+            limits: feed_web::limit::Limits::default(),
         };
         Self {
             stripe,
@@ -167,7 +169,6 @@ impl Server {
         let email = new_email();
         let mut browser = self.browser().await;
         browser.create_account(&email).await;
-        browser.login(&email, PASSWORD).await.expect(StatusCode::OK);
         (browser, email)
     }
 }
@@ -268,9 +269,15 @@ impl Browser {
     }
 
     async fn verify(&mut self, token: &str) -> Reply {
-        self.post("/verify-email", json!({ "token": token })).await
+        self.verify_with(token, PASSWORD).await
     }
 
+    async fn verify_with(&mut self, token: &str, password: &str) -> Reply {
+        let body = json!({ "token": token, "password": password });
+        self.post("/verify-email", body).await
+    }
+
+    /// Signs in to it, too.
     async fn create_account(&mut self, email: &str) {
         self.sign_up(email, PASSWORD)
             .await
@@ -280,7 +287,9 @@ impl Browser {
     }
 
     async fn enable_totp(&mut self) -> (Vec<u8>, Vec<String>) {
-        let setup = self.post("/totp/setup", json!({})).await;
+        let setup = self
+            .post("/totp/setup", json!({ "password": PASSWORD }))
+            .await;
         let setup = setup.expect(StatusCode::OK).body;
         let encoded = setup["secret"].as_str().unwrap();
         assert!(setup["uri"].as_str().unwrap().contains(encoded));
@@ -384,6 +393,8 @@ async fn signup_needs_verification_before_login() {
     assert!(mail.body.contains("https://feed.test/verify-email#token="));
     let token = token_in(&mail);
     browser.verify(&token).await.expect(StatusCode::NO_CONTENT);
+    // Whoever has both the mail and the password is signed in.
+    assert_eq!(browser.get("/me").await.body["email"], email);
     browser
         .verify(&token)
         .await
@@ -490,6 +501,39 @@ async fn each_signup_link_activates_only_its_own_password() {
         .expect(StatusCode::BAD_REQUEST);
 }
 
+/// Somebody signs up with the address of somebody else, who then follows the link
+/// in the mail. That must not give the first one an account with that address.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_signup_link_does_nothing_without_the_password() {
+    let server = Server::start().await;
+    let (mut stranger, mut owner) = (server.browser().await, server.browser().await);
+    let email = new_email();
+    stranger
+        .sign_up(&email, "the stranger's password")
+        .await
+        .expect(StatusCode::ACCEPTED);
+    let token = token_in(&next_mail(&email).await);
+    owner
+        .verify(&token)
+        .await
+        .expect_error(StatusCode::UNAUTHORIZED, "invalid_credentials");
+    assert!(owner.session().is_none());
+    stranger
+        .login(&email, "the stranger's password")
+        .await
+        .expect(StatusCode::UNAUTHORIZED);
+    // One link is not good for many guesses.
+    let mut last = StatusCode::UNAUTHORIZED;
+    for guess in 0..10 {
+        last = owner
+            .verify_with(&token, &format!("another guess {guess}"))
+            .await
+            .status;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
 async fn password_reset_works_once_and_ends_all_sessions() {
@@ -573,13 +617,14 @@ async fn links_and_sessions_expire() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
-async fn repeated_failures_lock_an_account_for_every_address() {
+async fn repeated_failures_stop_whoever_guesses_but_not_the_owner() {
     let server = Server::start().await;
-    let (_, email) = server.signed_in().await;
+    let (mut signed_in, email) = server.signed_in().await;
+    let attacker = server.browser().await;
     // Simultaneous guesses must not get past the limit either.
     let mut guesses = tokio::task::JoinSet::new();
     for _ in 0..12 {
-        let (mut browser, email) = (server.browser().await, email.clone());
+        let (mut browser, email) = (attacker.clone(), email.clone());
         guesses.spawn(async move { browser.login(&email, NEW_PASSWORD).await.status });
     }
     let results = guesses.join_all().await;
@@ -588,23 +633,102 @@ async fn repeated_failures_lock_an_account_for_every_address() {
         .filter(|status| **status == StatusCode::UNAUTHORIZED)
         .count();
     assert_eq!(checked, 5, "{results:?}");
-
-    let reply = server.browser().await.login(&email, PASSWORD).await;
-    let retry: u64 = reply.headers[header::RETRY_AFTER]
-        .to_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let reply = attacker.clone().login(&email, PASSWORD).await;
+    let retry = reply.headers[header::RETRY_AFTER].to_str().unwrap();
+    let retry: u64 = retry.parse().unwrap();
     assert!((1..=5).contains(&retry), "{retry}");
     reply.expect_error(StatusCode::TOO_MANY_REQUESTS, "throttled");
+
+    // Elsewhere, nothing changed.
+    let mut browser = server.browser().await;
+    browser.login(&email, PASSWORD).await.expect(StatusCode::OK);
+
+    // So many guesses from everywhere stop all strangers, but not a browser that
+    // was signed in before. Its proof is worth nothing for another account.
     execute(
-        "UPDATE app.throttle SET blocked_until = now()
+        "UPDATE app.throttle SET attempts = 99
          WHERE key = encode(sha256(convert_to('login-email:' || $1, 'UTF8')), 'hex')",
         &email,
     )
     .await;
-    let mut browser = server.browser().await;
-    browser.login(&email, PASSWORD).await.expect(StatusCode::OK);
+    let mut stranger = server.browser().await;
+    let (mut other, _) = server.signed_in().await;
+    for (browser, password, expected) in [
+        (&mut stranger, NEW_PASSWORD, StatusCode::UNAUTHORIZED),
+        (&mut other, PASSWORD, StatusCode::TOO_MANY_REQUESTS),
+        (&mut signed_in, PASSWORD, StatusCode::OK),
+    ] {
+        browser.login(&email, password).await.expect(expected);
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn one_address_or_tenant_can_only_ask_so_much() {
+    let server = Server::start().await;
+    let (mut browser, _) = server.signed_in().await;
+    let mut refused = None;
+    for _ in 0..700 {
+        let reply = browser.get("/providers").await;
+        if reply.status != StatusCode::OK {
+            refused = Some(reply);
+            break;
+        }
+    }
+    let refused = refused.expect("no limit for one address");
+    assert!(refused.headers.contains_key(header::RETRY_AFTER));
+    refused.expect_error(StatusCode::TOO_MANY_REQUESTS, "throttled");
+    // Nor does it help to come from many.
+    let replies = (0..1500_u16).map(|n| {
+        let mut browser = browser.clone();
+        browser.ip = format!("2001:db8:{n:x}::1");
+        async move { browser.get("/me").await.status }
+    });
+    let statuses: Vec<StatusCode> = stream::iter(replies).buffer_unordered(50).collect().await;
+    assert!(
+        statuses.contains(&StatusCode::TOO_MANY_REQUESTS),
+        "no limit for one tenant"
+    );
+    let (mut other, _) = server.signed_in().await;
+    other.get("/me").await.expect(StatusCode::OK);
+
+    // Passwords cost far more than anything else.
+    let mut guesser = server.browser().await;
+    let mut statuses = Vec::new();
+    for _ in 0..31 {
+        statuses.push(guesser.sign_up("no address", "short").await.status);
+    }
+    assert_eq!(statuses[29], StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(statuses[30], StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_page_left_open_does_not_keep_its_session_alive() {
+    let server = Server::start().await;
+    let (mut browser, email) = server.signed_in().await;
+    for (path, expected) in [
+        ("/api/overview", StatusCode::UNAUTHORIZED),
+        ("/api/items", StatusCode::OK),
+    ] {
+        execute(
+            "UPDATE app.sessions s SET last_seen_at = now() - interval '11 hours' FROM app.users u
+             WHERE u.id = s.user_id AND u.email = $1",
+            &email,
+        )
+        .await;
+        browser.get(path).await.expect(StatusCode::OK);
+        execute(
+            "UPDATE app.sessions s SET last_seen_at = last_seen_at - interval '2 hours' FROM app.users u
+             WHERE u.id = s.user_id AND u.email = $1",
+            &email,
+        )
+        .await;
+        browser.get("/me").await.expect(expected);
+        if expected != StatusCode::OK {
+            browser.login(&email, PASSWORD).await.expect(StatusCode::OK);
+        }
+    }
 }
 
 // ----------------------------------------------------------------- sessions ----
@@ -671,7 +795,7 @@ async fn second_factor_is_required_and_codes_work_once() {
         other.get(path).await.expect(StatusCode::UNAUTHORIZED);
     }
     other
-        .post("/totp/setup", json!({}))
+        .post("/totp/setup", json!({ "password": PASSWORD }))
         .await
         .expect(StatusCode::UNAUTHORIZED);
 
@@ -728,9 +852,17 @@ async fn second_factor_guesses_are_limited_across_sessions() {
 async fn second_factor_can_be_turned_off_with_a_code() {
     let server = Server::start().await;
     let (mut browser, email) = server.signed_in().await;
+    // With a stolen session alone, nobody can keep the owner out.
+    for password in ["", NEW_PASSWORD] {
+        browser
+            .post("/totp/setup", json!({ "password": password }))
+            .await
+            .expect_error(StatusCode::UNAUTHORIZED, "invalid_credentials");
+    }
     let (secret, _) = browser.enable_totp().await;
+    assert!(next_mail(&email).await.subject.contains("turned on"));
     browser
-        .post("/totp/setup", json!({}))
+        .post("/totp/setup", json!({ "password": PASSWORD }))
         .await
         .expect_error(StatusCode::CONFLICT, "conflict");
     let code = totp::code_at(&secret, totp::current_step());
@@ -908,6 +1040,8 @@ async fn no_credential_is_stored_in_plain_text() {
         assert_eq!(rows.contains(&email), table == "app.users", "{table}");
         dump.push_str(&rows);
     }
+    // That the second factor was turned on.
+    next_mail(&email).await;
     let reset = token_in(&next_mail(&email).await);
     let hex = |bytes: &[u8]| data_encoding::HEXLOWER.encode(bytes);
     for (what, value) in [

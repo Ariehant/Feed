@@ -1,5 +1,5 @@
 //! The page. Everybody from an allowed address may load it: it is as public as
-//! this code. It uses modules and styles of the app, which the web process serves.
+//! this code. It uses modules and styles of the app, but serves them itself.
 
 use axum::{
     http::header,

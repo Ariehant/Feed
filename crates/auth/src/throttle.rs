@@ -9,20 +9,68 @@ use sqlx::PgPool;
 use crate::AuthError;
 
 /// `free` attempts pass, then each further one is followed by a delay that
-/// doubles from 5 seconds to 15 minutes. The delay is capped so that nobody can
-/// lock an account's owner out for long. A quiet day resets the count.
+/// doubles from 5 seconds to 15 minutes. A quiet day resets the count.
 #[derive(Clone, Copy)]
 pub(crate) struct Limit {
     scope: &'static str,
     free: i32,
 }
 
-pub(crate) const LOGIN_EMAIL: Limit = Limit::new("login-email", 5);
 pub(crate) const LOGIN_IP: Limit = Limit::new("login-ip", 20);
 pub(crate) const SECOND_FACTOR: Limit = Limit::new("second-factor", 5);
+/// A password again, by somebody who is signed in.
+pub(crate) const CONFIRM: Limit = Limit::new("confirm-password", 5);
+/// Passwords sent along with one emailed link.
+pub(crate) const LINK: Limit = Limit::new("link", 10);
 /// Signup and password reset both send mail to an address the caller picks.
-pub(crate) const MAIL_EMAIL: Limit = Limit::new("mail-email", 3);
 pub(crate) const MAIL_IP: Limit = Limit::new("mail-ip", 10);
+pub(crate) const MAIL_EMAIL: Limit = Limit::new("mail-email", 10);
+
+/// What is counted for an account that somebody only claims is theirs. If there was
+/// one strict limit for the account, anybody could use it up and keep its owner
+/// out. So strict limits are for one address, or for a browser that was signed in
+/// before, which no other can use up. The one for all others is only there to stop
+/// guesses from many addresses.
+pub(crate) struct Claims {
+    pair: Limit,
+    device: Limit,
+    others: Limit,
+}
+
+pub(crate) const LOGIN: Claims = Claims {
+    pair: Limit::new("login-email-ip", 5),
+    device: Limit::new("login-device", 5),
+    others: Limit::new("login-email", 100),
+};
+pub(crate) const MAIL: Claims = Claims {
+    pair: Limit::new("mail-email-ip", 3),
+    device: Limit::new("mail-device", 3),
+    others: MAIL_EMAIL,
+};
+
+impl Claims {
+    /// `device` is proof of an earlier sign-in to this account, already checked.
+    /// Returns what was counted, to [`clear`](Limit::clear) it.
+    pub(crate) async fn attempt(
+        &self,
+        pool: &PgPool,
+        email: &str,
+        ip: &str,
+        device: Option<&str>,
+    ) -> Result<Vec<(Limit, String)>, AuthError> {
+        let counted = match device {
+            Some(device) => vec![(self.device, device.to_owned())],
+            None => vec![
+                (self.pair, format!("{email} {ip}")),
+                (self.others, email.to_owned()),
+            ],
+        };
+        for (limit, subject) in &counted {
+            limit.attempt(pool, subject).await?;
+        }
+        Ok(counted)
+    }
+}
 
 /// Invitations of one tenant, which could otherwise be withdrawn and repeated.
 pub(crate) const INVITE_TENANT: Limit = Limit::new("invite-tenant", 20);

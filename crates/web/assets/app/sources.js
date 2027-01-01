@@ -9,6 +9,8 @@ const ERRORS = {
   unreachable: "The server could not be reached.",
   not_allowed: "The address leads to somewhere that may not be fetched.",
   bad_redirect: "It redirects too often, or to nowhere.",
+  too_many_items: "It brought more today than a source may. The rest follows tomorrow.",
+  unusable: "It has something in it that cannot be stored.",
   not_a_feed: "There is something else than a feed at this address.",
   too_large: "The document is too large.",
   bad_encoding: "The document is damaged.",

@@ -153,6 +153,7 @@ impl Auth {
             .fetch_one(&self.pool)
             .await?;
         let tenant = tenant.ok_or(AuthError::Token)?;
+        throttle::LINK.attempt(&self.pool, token).await?;
         password::check_policy(&self.http, &self.breaches, password).await?;
         let password = self.hasher.hash(password).await?;
         let user = Uuid::new_v4();

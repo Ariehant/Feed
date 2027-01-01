@@ -28,7 +28,8 @@ use feed_crypto::KeyRing;
 use sqlx::PgPool;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-pub use access::{Allowed, Limiter};
+pub use access::{Allowed, limiter};
+use feed_web::limit::Limiter;
 pub use jobs::Jobs;
 
 /// What request handlers share.
@@ -73,6 +74,7 @@ pub fn router(console: Arc<Console>) -> Router {
         .route("/admin", get(page::page))
         .route("/admin/{page}", get(page::page))
         .route("/admin/admin.js", get(page::script))
+        .route("/admin/assets/{name}", get(feed_web::shared))
         .nest("/admin/api", api)
         .fallback(feed_web::missing)
         .layer(middleware::from_fn_with_state(

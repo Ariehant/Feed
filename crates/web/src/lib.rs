@@ -5,11 +5,13 @@ mod audit;
 mod billing;
 pub mod cookies;
 mod csrf;
+mod drain;
 pub mod error;
 mod export;
 pub mod extract;
 mod feeds;
 mod items;
+pub mod limit;
 mod push;
 mod settings;
 mod site;
@@ -30,7 +32,7 @@ use feed_billing::Shop;
 use feed_crypto::KeyRing;
 use feed_push::NtfyServer;
 use feed_search::Search;
-pub use site::missing;
+pub use site::{missing, shared};
 use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
@@ -69,6 +71,7 @@ pub struct AppState {
     pub ntfy: NtfyServer,
     /// Missing if no payment provider is set up.
     pub shop: Option<Shop>,
+    pub limits: limit::Limits,
 }
 
 /// The JSON API.
@@ -83,7 +86,8 @@ pub fn api(state: Arc<AppState>) -> Router {
         .merge(team::router(state.clone()))
         .merge(push::router(state.clone()))
         .merge(start::router(state.clone()))
-        .merge(settings::router(state))
+        .merge(settings::router(state.clone()))
+        .layer(middleware::from_fn_with_state(state, limit::by_address))
 }
 
 /// The pages: public ones, and the app that uses the API.
@@ -100,10 +104,19 @@ pub fn app(routes: Router) -> Router {
             StatusCode::SERVICE_UNAVAILABLE,
             REQUEST_TIMEOUT,
         ))
+        .layer(middleware::from_fn(drain::drain))
         // The path only: query strings can carry OAuth codes.
-        .layer(TraceLayer::new_for_http().make_span_with(|request: &Request| {
-            tracing::info_span!("request", method = %request.method(), path = request.uri().path())
-        }))
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                tracing::info_span!(
+                    "request",
+                    method = %request.method(),
+                    path = request.uri().path(),
+                    // Filled in once it is known, see `extract::AnySession`.
+                    tenant = tracing::field::Empty,
+                )
+            }),
+        )
         // Outermost, so responses produced by the layers above are covered too.
         .layer(middleware::from_fn(security_headers))
 }
@@ -174,6 +187,24 @@ mod tests {
         let response = send(request).await;
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_hardened(&response);
+    }
+
+    /// The connection must stay usable, whatever became of the request.
+    #[tokio::test]
+    async fn a_refused_body_is_read_to_its_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let taken = Arc::new(AtomicUsize::new(0));
+        let counted = taken.clone();
+        let body = futures_util::stream::iter((0..1500).map(move |_| {
+            counted.fetch_add(1000, Ordering::Relaxed);
+            Ok::<_, std::io::Error>(vec![b'x'; 1000])
+        }));
+        // It has no CSRF token.
+        let request = Request::post("/echo").body(Body::from_stream(body));
+        let response = send(request.unwrap()).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(taken.load(Ordering::Relaxed), 1_500_000);
     }
 
     #[tokio::test]

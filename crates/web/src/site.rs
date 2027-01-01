@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use axum::{
     Router,
-    extract::Request,
+    extract::{Path, Request},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
@@ -118,6 +118,19 @@ fn serve(asset: &Asset, request: &HeaderMap) -> Response {
         headers.insert(header::ETAG, tag);
     }
     response
+}
+
+/// Part of the app, for the console to serve as its own. Nothing it runs may come
+/// from the web process, which has more to do with strangers.
+pub async fn shared(Path(name): Path<String>, request: Request) -> Response {
+    let asset = ASSETS.iter().find(|asset| {
+        ["api.js", "audit.js", "dom.js", "app.css"].contains(&name.as_str())
+            && asset.path.strip_prefix("/assets/") == Some(&name)
+    });
+    match asset {
+        Some(asset) => serve(asset, request.headers()),
+        None => missing(request).await,
+    }
 }
 
 /// The answer to whatever is not there.

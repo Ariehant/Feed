@@ -135,6 +135,8 @@ impl IntoResponse for ApiError {
                 AuthError::Conflict => (StatusCode::CONFLICT, "conflict"),
                 AuthError::Seats => (StatusCode::FORBIDDEN, "no_seat_left"),
                 AuthError::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+                AuthError::Stale => (StatusCode::FORBIDDEN, "sign_in_again"),
+                AuthError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
                 AuthError::Throttled(_) => (StatusCode::TOO_MANY_REQUESTS, "throttled"),
                 AuthError::Provider(reason) => {
                     tracing::warn!(reason, "oauth provider error");
@@ -155,6 +157,7 @@ impl IntoResponse for ApiError {
                 SubscriptionError::Database(cause) => internal(cause),
             },
             Self::Ingest(IngestError::Suspended) => (StatusCode::PAYMENT_REQUIRED, "suspended"),
+            Self::Ingest(IngestError::Backlog) => (StatusCode::TOO_MANY_REQUESTS, "backlog"),
             Self::Ingest(cause) => internal(cause),
             Self::Settings(error) => match error {
                 SettingsError::Keywords => (StatusCode::UNPROCESSABLE_ENTITY, "keywords"),

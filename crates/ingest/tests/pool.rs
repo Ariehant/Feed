@@ -1066,3 +1066,145 @@ async fn a_deleted_tenant_leaves_nothing_but_what_others_have() {
     }
     assert_eq!(count("app.items WHERE title LIKE 'Sample:%'").await, 4);
 }
+
+/// Nothing that one sender pushes may hold up what others do.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_document_that_cannot_be_saved_does_not_block_the_queue() {
+    const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    const SPELLED_OUT: &[u8] = b"!$(),/:;?@[\\]^`{|}~";
+    let world = World::new().await;
+    let (sender, other) = (world.tenant().await, world.tenant().await);
+    // Short enough as a link, but far longer once it is spelled out.
+    // And it must not be one that the index can compress.
+    let mut long = "https://a.test/?q=".to_owned();
+    while long.len() < 1950 {
+        let random = Uuid::new_v4().into_bytes();
+        for (letter, other) in random[..6].iter().zip(&random[10..]) {
+            long.push(char::from(LETTERS[usize::from(*letter) % LETTERS.len()]));
+            long.push(char::from(
+                SPELLED_OUT[usize::from(*other) % SPELLED_OUT.len()],
+            ));
+        }
+    }
+    for (tenant, link) in [(&sender, long.as_str()), (&other, "https://b.test/1")] {
+        let mut tx = tenant.begin().await;
+        let (feed, key) = subscriptions::add_webhook(&mut tx, &key_ring(), "Scanner")
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let body = rss(&[("1", link, "text")]);
+        let signature = sign(key.as_str(), &body);
+        let accepted =
+            webhook::accept(&world.web, &key_ring(), feed, &signature, body.as_bytes()).await;
+        assert!(accepted.unwrap());
+    }
+    while world.ingest.run_webhook_once().await.unwrap() {}
+    assert_eq!(count("pgmq.q_webhook").await, 0);
+    assert_eq!(other.inbox().await.len(), 1);
+    assert_eq!(sender.inbox().await.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_pool_takes_only_so_much_from_one_feed_in_a_day() {
+    let world = World::new().await;
+    let tenant = world.tenant_on("team").await;
+    world.publish("many.test/", many(1));
+    tenant.subscribe("http://many.test/").await;
+    world.poll_due().await;
+    world.publish("many.test/", many(5000));
+    // Batches of a thousand: the limit is reached with the fifth, and with it the
+    // polls every minute end.
+    for _ in 0..5 {
+        world.poll_all().await;
+    }
+    assert_eq!(count(ENTRIES).await, 5000);
+    world.publish("many.test/", many(4999) + "<!-- changed -->");
+    world.publish("more.test/", many(1));
+    world.poll_all().await;
+    let refused = "app.feeds WHERE last_error = 'too_many_items'
+                   AND next_fetch_at > now() + interval '20 minutes'";
+    assert_eq!(count(refused).await, 1);
+    // A new day.
+    execute("UPDATE app.feeds SET counted_on = counted_on - 1").await;
+    world.poll_all().await;
+    assert_eq!(count(refused).await, 0);
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn one_tenant_cannot_fill_the_queue_for_pushed_documents() {
+    let world = World::new().await;
+    let (eager, other) = (world.tenant().await, world.tenant().await);
+    let mut accepted = Vec::new();
+    for (tenant, times) in [(&eager, 51), (&other, 1)] {
+        let mut tx = tenant.begin().await;
+        let added = subscriptions::add_webhook(&mut tx, &key_ring(), "Scanner").await;
+        let (feed, key) = added.unwrap();
+        tx.commit().await.unwrap();
+        let body = rss(&[("1", "https://a.test/1", "text")]);
+        let signature = sign(key.as_str(), &body);
+        for _ in 0..times {
+            let pushed =
+                webhook::accept(&world.web, &key_ring(), feed, &signature, body.as_bytes()).await;
+            accepted.push(pushed);
+        }
+    }
+    let (last, others) = (accepted.remove(50), accepted);
+    assert!(matches!(last, Err(IngestError::Backlog)), "{last:?}");
+    assert!(others.into_iter().all(|pushed| matches!(pushed, Ok(true))));
+}
+
+/// Somebody whose feed a tenant also reads could otherwise make news disappear
+/// that they know will come.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn nothing_urgent_stays_hidden_behind_a_decoy() {
+    let world = World::new().await;
+    let link = "https://vendor.test/advisory/1";
+    world.publish("decoy.test/", rss(&[("1", link, "nothing to see")]));
+    world.publish("vendor.test/", rss(&[("1", link, "remote code execution")]));
+    let tenant = world.tenant().await;
+    for feed in ["http://decoy.test/", "http://vendor.test/"] {
+        tenant.subscribe(feed).await;
+        world.poll_due().await;
+    }
+    let inbox = tenant.inbox().await;
+    let (decoy, real) = match &inbox[..] {
+        [one, two] if one.duplicate_of.is_some() => (two.id, one.id),
+        [one, two] => (one.id, two.id),
+        other => panic!("{other:?}"),
+    };
+    let mut db = connect("postgres").await;
+    for order in [[(decoy, 3_i16), (real, 1)], [(real, 1), (decoy, 3)]] {
+        sqlx::query(
+            "UPDATE app.tenant_items SET state = 'waiting', priority = NULL,
+                    duplicate_of = CASE item_id WHEN $1 THEN $2 END
+             WHERE item_id IN ($1, $2)",
+        )
+        .bind(real)
+        .bind(decoy)
+        .execute(&mut db)
+        .await
+        .unwrap();
+        for (item, priority) in order {
+            sqlx::query(
+                "SELECT app.apply_scores($1, 'classified', ARRAY[$2], ARRAY[$3], ARRAY[50::int2])",
+            )
+            .bind(item)
+            .bind(tenant.id)
+            .bind(priority)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        }
+        assert!(
+            tenant
+                .inbox()
+                .await
+                .iter()
+                .all(|item| item.duplicate_of.is_none())
+        );
+    }
+}

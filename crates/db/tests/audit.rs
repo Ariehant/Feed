@@ -377,6 +377,7 @@ async fn a_new_key_replaces_the_old_one_everywhere() {
     // Hashes, and keys that are wrapped by another.
     let others = [
         "app.audit_log.hash",
+        "app.admin_access.token_hash",
         "app.auth_tokens.token_hash",
         "app.feed_items.entry_key",
         "app.feeds.body_hash",

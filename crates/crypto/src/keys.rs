@@ -170,6 +170,8 @@ pub enum Purpose {
     PushTopic,
     /// Where a tenant wants notifications, and the key they are signed with.
     PushWebhook,
+    /// Shows that a user signed in with a browser before.
+    Device(Uuid),
 }
 
 impl fmt::Display for Purpose {
@@ -182,6 +184,7 @@ impl fmt::Display for Purpose {
             Self::ModelKey => f.write_str("model-key"),
             Self::PushTopic => f.write_str("push-topic"),
             Self::PushWebhook => f.write_str("push-webhook"),
+            Self::Device(user) => write!(f, "device:{user}"),
         }
     }
 }

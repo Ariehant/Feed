@@ -8,11 +8,22 @@ permissions:
   contents: read
 
 jobs:
+  # A tag can be pushed for any commit. Only what was merged becomes a release.
+  merged:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, fetch-depth: 0 }
+      - env:
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: git merge-base --is-ancestor "$GITHUB_SHA" "origin/$BRANCH"
+
   ci:
     uses: ./.github/workflows/ci.yml
 
   images:
-    needs: ci
+    needs: [merged, ci]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -49,6 +60,8 @@ jobs:
           target: ${{ matrix.target }}
           push: true
           provenance: mode=max
+          # What is in the image, attached to it.
+          attests: type=sbom,generator=docker/buildkit-syft-scanner:stable-1@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
           tags: ${{ steps.name.outputs.image }}:${{ github.ref_name }}
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the digest

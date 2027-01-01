@@ -10,7 +10,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     tmpfs: [/tmp]
     ports: ["127.0.0.1:${FEED_MAIL_PORT:-8025}:8025"]
-    networks: [egress]
+    networks: [egress_worker]
 
   # Object storage, in a volume.
   objects:

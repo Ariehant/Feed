@@ -6,12 +6,13 @@ use axum::{
     Json, Router,
     extract::{Path, Query, State},
     http::{HeaderValue, StatusCode, header},
+    middleware,
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
 use axum_extra::extract::CookieJar;
 use feed_auth::{
-    AuthError, Role, SessionInfo, SignedIn, TotpSetup,
+    AuthError, REMEMBERED, Role, SessionInfo, SignedIn, TotpSetup,
     oauth::{Flow, Provider},
 };
 use feed_crypto::Token;
@@ -25,25 +26,31 @@ use crate::{
     AppState, cookies,
     error::ApiError,
     extract::{Account, AnySession, ClientInfo, SignedInSession},
+    limit,
 };
 
 type AppStateRef = State<Arc<AppState>>;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/csrf", get(csrf))
         .route("/signup", post(sign_up))
         .route("/verify-email", post(verify_email))
         .route("/accept-invitation", post(accept_invitation))
         .route("/login", post(login))
+        .route("/password/reset", post(reset_password))
+        .route("/totp/setup", post(totp_setup))
+        // All those above hash a password.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            limit::passwords,
+        ))
+        .route("/csrf", get(csrf))
         .route("/login/totp", post(login_totp))
         .route("/logout", post(logout))
         .route("/password/forgot", post(forgot_password))
-        .route("/password/reset", post(reset_password))
         .route("/me", get(me))
         .route("/sessions", get(sessions).delete(revoke_all))
         .route("/sessions/{id}", delete(revoke))
-        .route("/totp/setup", post(totp_setup))
         .route("/totp/enable", post(totp_enable))
         .route("/totp/disable", post(totp_disable))
         .route("/providers", get(providers))
@@ -68,13 +75,15 @@ struct EmailBody {
 }
 
 #[derive(Deserialize)]
-struct TokenBody {
+struct LinkBody {
     token: String,
+    password: SecretString,
 }
 
+/// Empty from those who have none.
 #[derive(Deserialize)]
-struct ResetBody {
-    token: String,
+struct PasswordBody {
+    #[serde(default)]
     password: SecretString,
 }
 
@@ -89,10 +98,12 @@ struct LoginStatus {
 }
 
 #[derive(Serialize)]
+#[expect(clippy::struct_excessive_bools, reason = "independent facts")]
 struct Me {
     email: String,
     role: Role,
     totp_enabled: bool,
+    has_password: bool,
     totp_enrolment_required: bool,
     /// Without a seat, only the account itself can be managed.
     seated: bool,
@@ -116,6 +127,14 @@ struct RecoveryCodes {
 
 fn with_session(jar: CookieJar, token: &Token) -> CookieJar {
     jar.add(cookies::build(cookies::SESSION, token.as_str().to_owned()))
+}
+
+fn with_sign_in(jar: CookieJar, signed_in: SignedIn) -> CookieJar {
+    let jar = with_session(jar, &signed_in.token);
+    match signed_in.device {
+        Some(mark) => jar.add(cookies::lasting(cookies::DEVICE, mark, REMEMBERED)),
+        None => jar,
+    }
 }
 
 fn without_session(jar: CookieJar) -> CookieJar {
@@ -147,16 +166,20 @@ async fn sign_up(
 async fn verify_email(
     State(state): AppStateRef,
     ClientInfo(client): ClientInfo,
-    Json(body): Json<TokenBody>,
-) -> Result<StatusCode, ApiError> {
-    state.auth.verify_email(&body.token, &client).await?;
-    Ok(StatusCode::NO_CONTENT)
+    jar: CookieJar,
+    Json(body): Json<LinkBody>,
+) -> Result<(CookieJar, StatusCode), ApiError> {
+    let signed_in = state
+        .auth
+        .verify_email(&body.token, &body.password, &client)
+        .await?;
+    Ok((with_sign_in(jar, signed_in), StatusCode::NO_CONTENT))
 }
 
 async fn accept_invitation(
     State(state): AppStateRef,
     ClientInfo(client): ClientInfo,
-    Json(body): Json<ResetBody>,
+    Json(body): Json<LinkBody>,
 ) -> Result<StatusCode, ApiError> {
     state
         .auth
@@ -171,17 +194,14 @@ async fn login(
     jar: CookieJar,
     Json(body): Json<Credentials>,
 ) -> Result<(CookieJar, Json<LoginStatus>), ApiError> {
-    let SignedIn {
-        token,
-        awaiting_totp,
-    } = state
+    let signed_in = state
         .auth
         .login(&body.email, &body.password, &client)
         .await?;
     let status = LoginStatus {
-        totp_required: awaiting_totp,
+        totp_required: signed_in.awaiting_totp,
     };
-    Ok((with_session(jar, &token), Json(status)))
+    Ok((with_sign_in(jar, signed_in), Json(status)))
 }
 
 async fn login_totp(
@@ -218,7 +238,7 @@ async fn forgot_password(
 async fn reset_password(
     State(state): AppStateRef,
     ClientInfo(client): ClientInfo,
-    Json(body): Json<ResetBody>,
+    Json(body): Json<LinkBody>,
 ) -> Result<StatusCode, ApiError> {
     state
         .auth
@@ -234,6 +254,7 @@ async fn me(SignedInSession(session): SignedInSession) -> Json<Me> {
         role: session.role,
         seated: session.seated,
         totp_enabled: session.totp_enabled,
+        has_password: session.has_password,
     })
 }
 
@@ -268,8 +289,9 @@ async fn revoke_all(
 async fn totp_setup(
     State(state): AppStateRef,
     SignedInSession(session): SignedInSession,
+    Json(body): Json<PasswordBody>,
 ) -> Result<Json<TotpEnrolment>, ApiError> {
-    let setup = state.auth.set_up_totp(&session).await?;
+    let setup = state.auth.set_up_totp(&session, &body.password).await?;
     let (qr_size, qr_path) = draw_qr(&setup.uri)?;
     Ok(Json(TotpEnrolment {
         setup,

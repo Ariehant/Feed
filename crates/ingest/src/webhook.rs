@@ -16,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     Ingest, IngestError,
     adapter::Kind,
-    queue::{self, Queue},
+    queue::{self, Queue, Received},
 };
 
 /// Documents from one tenant look alike to a thousand others only by accident,
@@ -46,12 +46,17 @@ pub(crate) async fn create_secret(
     Ok(secret)
 }
 
+/// Documents of one tenant that wait to be processed. One is at most a megabyte
+/// and takes far less than a second, so nobody waits long for the others.
+const MAX_WAITING: i32 = 50;
+
 /// Checks a pushed document's signature and queues it. `signature` has the form
 /// `sha256=<hex>`, an HMAC of the body. Returns whether it was accepted.
 ///
 /// # Errors
-/// [`IngestError::Suspended`] if the plan has no room for the source, or if the
-/// database is unavailable.
+/// [`IngestError::Suspended`] if the plan has no room for the source,
+/// [`IngestError::Backlog`] if too much is waiting, or if the database is
+/// unavailable.
 pub async fn accept(
     pool: &PgPool,
     ring: &KeyRing,
@@ -88,6 +93,13 @@ pub async fn accept(
     if suspended == Some(true) {
         return Err(IngestError::Suspended);
     }
+    let room: bool = sqlx::query_scalar("SELECT app.has_webhook_room($1)")
+        .bind(MAX_WAITING)
+        .fetch_one(&mut *tx)
+        .await?;
+    if !room {
+        return Err(IngestError::Backlog);
+    }
     let sealed = keystore::seal(&mut tx, ring, Purpose::WebhookBody, body).await?;
     let pushed = Pushed {
         tenant,
@@ -117,7 +129,8 @@ impl Ingest {
     /// # Errors
     /// If something of ours failed. The document is then tried again later.
     pub async fn run_webhook_once(&self) -> Result<bool, IngestError> {
-        let Some((id, message)) = queue::receive(&self.pool, Queue::Webhook).await? else {
+        let Some(Received { id, message }) = queue::receive(&self.pool, Queue::Webhook).await?
+        else {
             return Ok(false);
         };
         let (feed, body) = match self.open_pushed(message).await {
@@ -137,8 +150,15 @@ impl Ingest {
             let _turn = turn;
             Kind::Webhook.parse(&body, None)
         });
-        let (batch, failure) = match parsed.await? {
-            Ok(document) => (Some(self.prepare(feed, document, None, false).await?), None),
+        let (batch, failure) = match crate::parsed(parsed.await)? {
+            Ok(document) => match self.prepare(feed, document, None, false).await {
+                Err(error) if error.is_permanent() => {
+                    tracing::error!(%feed, %error, "pushed document cannot be saved");
+                    (None, Some("unusable"))
+                }
+                Err(IngestError::Budget) => (None, Some("too_many_items")),
+                batch => (Some(batch?), None),
+            },
             Err(error) => {
                 tracing::info!(%feed, %error, "pushed document failed");
                 (None, Some(error.code()))

@@ -14,8 +14,9 @@ use crate::{
     text::Markup,
 };
 
-/// Polls in progress at the same time.
-const SLOTS: usize = 16;
+/// Polls in progress at the same time. Mostly they wait, and some servers let them
+/// wait as long as they can. What takes memory has limits of its own.
+const SLOTS: usize = 48;
 /// A feed that is being polled is left alone by others for this long.
 const LEASE_SECONDS: f64 = 300.0;
 /// Must end well before the lease does.
@@ -48,6 +49,11 @@ enum PollError {
     Fetch(#[from] FetchError),
     #[error(transparent)]
     Parse(#[from] ParseError),
+    /// It was read, but cannot be saved.
+    #[error("the document cannot be saved")]
+    Unusable,
+    #[error("the limit for today is reached")]
+    Budget,
 }
 
 impl PollError {
@@ -56,6 +62,8 @@ impl PollError {
     fn code(&self) -> String {
         let code = match self {
             Self::Parse(error) => error.code(),
+            Self::Unusable => "unusable",
+            Self::Budget => "too_many_items",
             Self::Fetch(error) => match error {
                 FetchError::Status { status, .. } => return format!("http_{status}"),
                 FetchError::Dns | FetchError::Blocked | FetchError::Transport(_) => "unreachable",
@@ -150,12 +158,22 @@ impl Ingest {
 
     /// Polls one feed and records the outcome.
     pub async fn poll(&self, claim: Claim) {
-        let feed = claim.id;
+        let (feed, failures) = (claim.id, claim.fail_count);
         let result = tokio::time::timeout(POLL_DEADLINE, self.try_poll(claim))
             .await
             .unwrap_or(Err(IngestError::Timeout));
         if let Err(error) = result {
             tracing::error!(%feed, %error, "poll abandoned");
+            let fault = match error {
+                IngestError::Budget => Some(PollError::Budget),
+                error if error.is_permanent() => Some(PollError::Unusable),
+                _ => None,
+            };
+            if let Some(error) = fault
+                && self.record_failure(feed, failures, &error).await.is_ok()
+            {
+                return;
+            }
             let released = sqlx::query(
                 "UPDATE app.feeds SET lease = NULL, leased_until = NULL,
                      next_fetch_at = now() + make_interval(secs => $3)
@@ -175,7 +193,7 @@ impl Ingest {
         match self.download(&claim).await? {
             Err(error) => {
                 tracing::info!(%feed, %error, "feed failed");
-                self.record_failure(&claim, &error).await
+                self.record_failure(feed, claim.fail_count, &error).await
             }
             Ok(None) => self.record_unchanged(feed).await,
             Ok(Some(changed)) => {
@@ -251,14 +269,16 @@ impl Ingest {
         let parsed = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let mut document = kind.parse(&response.body, Some(&response.url))?;
-            Ok(Some(Changed {
+            Ok(Changed {
                 title: document.title.take(),
                 document,
                 response,
                 body_hash,
-            }))
+            })
         });
-        Ok(parsed.await?)
+        Ok(crate::parsed(parsed.await)?
+            .map(Some)
+            .map_err(PollError::from))
     }
 
     async fn record_unchanged(&self, feed: Uuid) -> Result<(), IngestError> {
@@ -269,17 +289,22 @@ impl Ingest {
         Ok(())
     }
 
-    async fn record_failure(&self, claim: &Claim, error: &PollError) -> Result<(), IngestError> {
+    async fn record_failure(
+        &self,
+        feed: Uuid,
+        failures: i32,
+        error: &PollError,
+    ) -> Result<(), IngestError> {
         let mut tx = self.pool.begin().await?;
-        let failures = claim.fail_count.saturating_add(1);
-        let wait = backoff(interval(&mut tx, claim.id).await?, failures);
+        let failures = failures.saturating_add(1);
+        let wait = backoff(interval(&mut tx, feed).await?, failures);
         let wait = jittered(wait.max(error.retry_after()).min(DAY_SECONDS));
         let updated = sqlx::query(
             "UPDATE app.feeds SET lease = NULL, leased_until = NULL, fail_count = $3,
                  last_error = $4, next_fetch_at = now() + make_interval(secs => $5)
              WHERE id = $1 AND lease = $2",
         )
-        .bind(claim.id)
+        .bind(feed)
         .bind(self.lease)
         .bind(failures)
         .bind(error.code())

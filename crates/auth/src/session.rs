@@ -11,9 +11,10 @@ use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::json;
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::{Auth, AuthError, Client, account::with_floor, normalise_email, throttle};
+use crate::{Auth, AuthError, Client, account::RESPONSE_FLOOR, normalise_email, throttle};
 
 /// A session ends this long after sign-in, however active it is.
 const LIFETIME: &str = "7 days";
@@ -40,6 +41,8 @@ pub struct Session {
     pub email: String,
     pub role: Role,
     pub totp_enabled: bool,
+    /// Without one, the user signs in through a provider only.
+    pub has_password: bool,
     /// The password was right but the second factor is still missing.
     pub awaiting_totp: bool,
     /// The plan has a seat for this user. If it shrinks, those who came last
@@ -80,6 +83,8 @@ impl Session {
 pub struct SignedIn {
     pub token: Token,
     pub awaiting_totp: bool,
+    /// For [`Client::device`] next time. After a sign-in with a password.
+    pub device: Option<String>,
 }
 
 /// A row in the user's list of sessions.
@@ -107,10 +112,29 @@ impl Auth {
         password: &SecretString,
         client: &Client,
     ) -> Result<SignedIn, AuthError> {
+        // An account costs a few more queries and leaves a record of the failure.
+        // How long that takes must not show.
+        let deadline = Instant::now() + RESPONSE_FLOOR;
+        let result = self.try_login(email, password, client).await;
+        if result.is_err() {
+            tokio::time::sleep_until(deadline).await;
+        }
+        result
+    }
+
+    async fn try_login(
+        &self,
+        email: &str,
+        password: &SecretString,
+        client: &Client,
+    ) -> Result<SignedIn, AuthError> {
         let email = normalise_email(email).map_err(|_| AuthError::Credentials)?;
         let ip = throttle::ip_subject(client.ip);
         throttle::LOGIN_IP.attempt(&self.pool, &ip).await?;
-        throttle::LOGIN_EMAIL.attempt(&self.pool, &email).await?;
+        let device = self.known_device(&email, client).await?;
+        let counted = throttle::LOGIN
+            .attempt(&self.pool, &email, &ip, device)
+            .await?;
 
         let tenant = self.tenant_for_email(&email).await?;
         let account: Option<(Uuid, Option<String>)> = match tenant {
@@ -127,23 +151,19 @@ impl Auth {
         let hash = account.as_ref().and_then(|(_, hash)| hash.as_deref());
         let matches = self.hasher.verify(password, hash).await?;
         let (Some(tenant), Some((user, _)), true) = (tenant, &account, matches) else {
-            // An account leaves a record. That takes time, which must not show.
-            with_floor(async {
-                let (Some(tenant), Some(_)) = (tenant, &account) else {
-                    tracing::info!(target: "audit", ip = %client.ip, "sign-in without an account");
-                    return Ok(());
-                };
-                let mut tx = TenantTx::begin(&self.pool, tenant).await?;
-                // Whoever this is has not shown to be the account's owner.
-                let by = Actor {
-                    user: None,
-                    ip: Some(client.ip),
-                };
-                let details = json!({ "email": email });
-                audit::record(&mut tx, "sign_in.failed", by, details).await?;
-                tx.commit().await
-            })
-            .await?;
+            let (Some(tenant), Some(_)) = (tenant, &account) else {
+                tracing::info!(target: "audit", ip = %client.ip, "sign-in without an account");
+                return Err(AuthError::Credentials);
+            };
+            let mut tx = TenantTx::begin(&self.pool, tenant).await?;
+            // Whoever this is has not shown to be the account's owner.
+            let by = Actor {
+                user: None,
+                ip: Some(client.ip),
+            };
+            let details = json!({ "email": email });
+            audit::record(&mut tx, "sign_in.failed", by, details).await?;
+            tx.commit().await?;
             return Err(AuthError::Credentials);
         };
 
@@ -160,18 +180,26 @@ impl Auth {
         if unchanged.is_none() {
             return Err(AuthError::Credentials);
         }
-        let signed_in = start_session(&mut tx, *user, client, "password").await?;
+        let mut signed_in = start_session(&mut tx, *user, client, "password").await?;
+        signed_in.device = Some(self.mark_device(&mut tx, *user).await?);
         tx.commit().await?;
-        throttle::LOGIN_EMAIL.clear(&self.pool, &email).await?;
+        for (limit, subject) in counted {
+            limit.clear(&self.pool, &subject).await?;
+        }
         throttle::LOGIN_IP.refund(&self.pool, &ip).await?;
         Ok(signed_in)
     }
 
     /// Resolves a session cookie, or `None` if it is unknown, expired or idle.
+    /// `in_use` is whether this request says that somebody is there.
     ///
     /// # Errors
     /// If the database is unavailable.
-    pub async fn authenticate(&self, token: &str) -> Result<Option<Session>, AuthError> {
+    pub async fn authenticate(
+        &self,
+        token: &str,
+        in_use: bool,
+    ) -> Result<Option<Session>, AuthError> {
         let hash = hash_credential(token);
         let tenant: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_session($1)")
             .bind(hash)
@@ -184,6 +212,7 @@ impl Auth {
         let session: Option<Session> = sqlx::query_as(
             "SELECT s.id, s.tenant_id, s.user_id, u.email, u.role, s.awaiting_totp,
                     u.totp_secret IS NOT NULL AS totp_enabled,
+                    u.has_password,
                     t.status IN ('read_only', 'paused') AS read_only,
                     u.role <> 'member' OR app.seat_limit(t.plan) > (
                         SELECT count(*) FROM app.users o
@@ -198,7 +227,7 @@ impl Auth {
         .bind(hash)
         .fetch_optional(&mut *tx)
         .await?;
-        if let Some(session) = &session {
+        if let Some(session) = session.as_ref().filter(|_| in_use) {
             // Once a minute is precise enough, and spares a write per request.
             sqlx::query(
                 "UPDATE app.sessions SET last_seen_at = now()
@@ -299,6 +328,12 @@ pub(crate) async fn start_session(
     client: &Client,
     method: &str,
 ) -> Result<SignedIn, AuthError> {
+    // A second factor that is being turned on ends all sessions but one. Without
+    // the lock, it could miss this one, which does not ask for it yet.
+    sqlx::query("SELECT 1 FROM app.users WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(user)
+        .execute(&mut **tx)
+        .await?;
     let token = Token::generate();
     let user_agent: String = client.user_agent.chars().take(MAX_USER_AGENT).collect();
     let awaiting_totp: bool = sqlx::query_scalar(
@@ -328,6 +363,7 @@ pub(crate) async fn start_session(
     Ok(SignedIn {
         token,
         awaiting_totp,
+        device: None,
     })
 }
 

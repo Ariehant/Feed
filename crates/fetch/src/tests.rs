@@ -234,6 +234,35 @@ async fn bodies_are_capped_before_and_after_decompression() {
     }
 }
 
+/// Large bodies have few places. A server that is slow on purpose would keep one.
+#[tokio::test]
+async fn a_slow_large_body_gives_its_place_back() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = Server {
+        address: listener.local_addr().unwrap(),
+        connections: Arc::default(),
+    };
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/xml\r\ncontent-length: 2000000\r\n\r\n";
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+            .write_all(&vec![b'x'; SMALL_BODY + 2048])
+            .await
+            .unwrap();
+        // Something all the time, so that no timeout for silence ends it.
+        while stream.write_all(b"x").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let fetcher = server.fetcher(only_public_test);
+    let from = Instant::now();
+    let result = get(&fetcher, "http://public.test/").await;
+    assert!(matches!(result, Err(FetchError::Timeout)));
+    assert!(from.elapsed() < LARGE_DEADLINE + Duration::from_secs(3));
+    assert_eq!(fetcher.large_bodies.available_permits(), LARGE_BODIES);
+}
+
 #[tokio::test]
 async fn compressed_bodies_are_decompressed() {
     let headers = "content-type: Text/XML; charset=utf-8\r\ncontent-encoding: gzip\r\n";

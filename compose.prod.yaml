@@ -46,3 +46,9 @@ services:
   postgres:
     build: !reset null
     image: ${FEED_POSTGRES_IMAGE:?set to name@sha256:digest}
+
+networks:
+  # Without it, Docker passes on visitors who use IPv6 under an address of its own.
+  # They would share one rate limit, and FEED_ADMIN_ALLOW would not know them.
+  public:
+    enable_ipv6: true

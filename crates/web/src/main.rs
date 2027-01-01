@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         search: Search::from_env(&env)?,
         ntfy: NtfyServer::from_env(&env)?,
         shop: billing,
+        limits: feed_web::limit::Limits::default(),
     };
 
     let checked = pool.clone();

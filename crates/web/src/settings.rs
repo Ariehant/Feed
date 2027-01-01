@@ -23,6 +23,9 @@ use crate::{
     feeds::{begin, commit},
 };
 
+/// Of each kind in one entry of the audit log.
+const LOGGED_WORDS: usize = 10;
+
 type AppStateRef = State<Arc<AppState>>;
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -63,7 +66,18 @@ async fn set_policy(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     if let Some(changed) = settings::set_keywords(&mut tx, &body.keywords).await? {
-        audit::record(&mut tx, "policy.changed", session.actor(), json!(changed)).await?;
+        // Entries are kept, so they must not grow with what somebody types.
+        let some = |words: &[String]| json!(words.iter().take(LOGGED_WORDS).collect::<Vec<_>>());
+        let mut details = json!({
+            "added": some(&changed.added),
+            "removed": some(&changed.removed),
+        });
+        let beyond = |words: &[String]| words.len().saturating_sub(LOGGED_WORDS);
+        let more = beyond(&changed.added) + beyond(&changed.removed);
+        if more > 0 {
+            details["more"] = json!(more);
+        }
+        audit::record(&mut tx, "policy.changed", session.actor(), details).await?;
     }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)

@@ -3,6 +3,7 @@
 use data_encoding::{BASE32_NOPAD, BASE32_NOPAD_NOCASE};
 use feed_crypto::{Purpose, Token, hash_credential};
 use feed_db::{TenantTx, audit, keystore};
+use secrecy::SecretString;
 use serde::Serialize;
 use serde_json::json;
 use url::Url;
@@ -48,12 +49,22 @@ impl Auth {
 
     /// Creates a secret, which takes effect once a code from it is confirmed.
     ///
+    /// Asks for the password again: with a stolen session, somebody could otherwise
+    /// keep the owner out for good.
+    ///
     /// # Errors
-    /// [`AuthError::Conflict`] if a second factor is already on.
-    pub async fn set_up_totp(&self, session: &Session) -> Result<TotpSetup, AuthError> {
+    /// [`AuthError::Conflict`] if a second factor is already on,
+    /// [`AuthError::Credentials`] or [`AuthError::Throttled`] for the password, or
+    /// [`AuthError::Stale`] if there is none and the sign-in was not just now.
+    pub async fn set_up_totp(
+        &self,
+        session: &Session,
+        password: &SecretString,
+    ) -> Result<TotpSetup, AuthError> {
         if session.totp_enabled {
             return Err(AuthError::Conflict);
         }
+        self.confirm_owner(session, password).await?;
         let secret = random::<SECRET_BYTES>()?;
         let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
         let purpose = Purpose::Totp(session.user_id);
@@ -75,6 +86,36 @@ impl Auth {
             secret,
             uri: uri.into(),
         })
+    }
+
+    async fn confirm_owner(
+        &self,
+        session: &Session,
+        password: &SecretString,
+    ) -> Result<(), AuthError> {
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        let (hash, recent): (Option<String>, bool) = sqlx::query_as(
+            "SELECT u.argon2_hash, s.created_at > now() - interval '10 minutes'
+             FROM app.sessions s JOIN app.users u ON u.id = s.user_id WHERE s.id = $1",
+        )
+        .bind(session.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(AuthError::Token)?;
+        drop(tx);
+        let Some(hash) = hash else {
+            return if recent {
+                Ok(())
+            } else {
+                Err(AuthError::Stale)
+            };
+        };
+        let subject = session.user_id.to_string();
+        throttle::CONFIRM.attempt(&self.pool, &subject).await?;
+        if !self.hasher.verify(password, Some(&hash)).await? {
+            return Err(AuthError::Credentials);
+        }
+        throttle::CONFIRM.clear(&self.pool, &subject).await
     }
 
     /// Turns the second factor on. Ends the user's other sessions, and returns a
@@ -134,8 +175,12 @@ impl Auth {
         let token = session::rotate(&mut tx, session.id).await?;
         let by = session.actor();
         audit::record(&mut tx, "second_factor.enabled", by, json!({})).await?;
+        let what = "From now on, signing in to your account takes a code from an app.";
+        let subject = "A second factor was turned on";
+        self.tell_owner(&mut tx, session.user_id, subject, what)
+            .await?;
         tx.commit().await?;
-        throttle::SECOND_FACTOR.clear(&self.pool, &subject).await?;
+        self.second_factor_accepted(session).await?;
         Ok((token, codes))
     }
 
@@ -167,6 +212,10 @@ impl Auth {
         let token = session::rotate(&mut tx, session.id).await?;
         let details = json!({ "method": method });
         audit::record(&mut tx, "second_factor.disabled", session.actor(), details).await?;
+        let what = "Your password alone is now enough to sign in to your account.";
+        let subject = "The second factor was turned off";
+        self.tell_owner(&mut tx, session.user_id, subject, what)
+            .await?;
         tx.commit().await?;
         self.second_factor_accepted(session).await?;
         Ok(token)

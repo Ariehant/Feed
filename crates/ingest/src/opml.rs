@@ -2,9 +2,13 @@
 
 use std::collections::HashSet;
 
-use quick_xml::{NsReader, XmlVersion, encoding::DecodingReader, events::Event};
+use quick_xml::{NsReader, XmlVersion, events::Event};
 
-use crate::{adapter::Source, limits::within_limits, subscriptions::Wanted};
+use crate::{
+    adapter::Source,
+    limits::{decode, within_limits},
+    subscriptions::Wanted,
+};
 
 /// Larger than any plan allows, so that nobody misses one that was cut off.
 const MAX_FEEDS: usize = 5000;
@@ -28,10 +32,11 @@ pub struct Opml {
 /// # Errors
 /// If `document` is something else, broken or too large.
 pub fn parse(document: &[u8]) -> Result<Opml, OpmlError> {
-    if !within_limits(document) {
+    let document = decode(document);
+    if !within_limits(&document) {
         return Err(OpmlError::TooLarge);
     }
-    let mut reader = NsReader::from_reader(DecodingReader::new(document));
+    let mut reader = NsReader::from_reader(document.as_ref());
     reader.config_mut().expand_empty_elements = true;
     let (mut found, mut seen, mut is_opml) = (Opml::default(), HashSet::new(), false);
     let mut buffer = Vec::new();

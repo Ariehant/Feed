@@ -11,17 +11,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::CookieJar;
-use feed_auth::{AuthError, Role, Session, ip_subject};
+use feed_auth::{AuthError, Role, Session};
+use feed_crypto::{Token, hash_credential};
 use feed_db::{TenantTx, audit};
-use feed_web::{cookies, error::ApiError, extract::ClientInfo};
-use governor::{
-    Quota, RateLimiter,
-    clock::{Clock, DefaultClock},
-    state::keyed::HashMapStateStore,
-};
+use feed_web::{cookies, error::ApiError, extract::ClientInfo, limit::Limiter};
+use governor::Quota;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -29,8 +26,6 @@ use crate::Console;
 
 /// For one address. A page takes a few requests.
 const PER_MINUTE: NonZeroU32 = NonZeroU32::new(120).unwrap();
-/// Of addresses to remember, before those that were idle are forgotten.
-const ADDRESSES: usize = 1000;
 
 /// Networks that may see the console. Written as addresses and networks with
 /// commas between them. Without any, nobody may.
@@ -64,26 +59,10 @@ impl Allowed {
     }
 }
 
-/// Requests of each address, apart from the limits of the public API.
-pub struct Limiter(RateLimiter<String, HashMapStateStore<String>, DefaultClock>);
-
-impl Default for Limiter {
-    fn default() -> Self {
-        Self(RateLimiter::hashmap(Quota::per_minute(PER_MINUTE)))
-    }
-}
-
-impl Limiter {
-    /// Counts a request, or says for how many seconds there may be no more.
-    fn count(&self, ip: IpAddr) -> Result<(), u64> {
-        if self.0.len() > ADDRESSES {
-            self.0.retain_recent();
-        }
-        self.0.check_key(&ip_subject(ip)).map_err(|early| {
-            let wait = early.wait_time_from(DefaultClock::default().now());
-            wait.as_secs() + 1
-        })
-    }
+/// Apart from the limits of the public API.
+#[must_use]
+pub fn limiter() -> Limiter {
+    Limiter::new(Quota::per_minute(PER_MINUTE))
 }
 
 /// Comes before everything else. From elsewhere, there is nothing here.
@@ -98,9 +77,9 @@ pub async fn gate(
         tracing::info!(ip = %client.ip, "refused an address that is not in FEED_ADMIN_ALLOW");
         return feed_web::missing(request).await;
     }
-    match console.limiter.count(client.ip) {
+    match console.limiter.count_ip(client.ip) {
         Ok(()) => next.run(request).await,
-        Err(wait) => ApiError::Auth(AuthError::Throttled(wait)).into_response(),
+        Err(error) => error.into_response(),
     }
 }
 
@@ -116,7 +95,7 @@ impl FromRequestParts<Arc<Console>> for Superadmin {
     ) -> Result<Self, ApiError> {
         let jar = CookieJar::from_headers(&parts.headers);
         let cookie = jar.get(cookies::SESSION).ok_or(ApiError::NotSignedIn)?;
-        let session = console.auth.authenticate(cookie.value()).await?;
+        let session = console.auth.authenticate(cookie.value(), true).await?;
         let mut session = session.ok_or(ApiError::NotSignedIn)?;
         if session.awaiting_totp {
             return Err(ApiError::NotSignedIn);
@@ -145,21 +124,30 @@ impl FromRequestParts<Arc<Console>> for Operator {
         console: &Arc<Console>,
     ) -> Result<Self, ApiError> {
         let Superadmin(session) = Superadmin::from_request_parts(parts, console).await?;
-        if open_until(console, session.id).await?.is_none() {
+        let jar = CookieJar::from_headers(&parts.headers);
+        if open_until(console, session.id, &jar).await?.is_none() {
             return Err(ApiError::Other(StatusCode::FORBIDDEN, "locked"));
         }
         Ok(Self(session))
     }
 }
 
+/// The console is open for the browser that gave the code. The session alone does
+/// not count: the web process sees it too.
 async fn open_until(
     console: &Console,
     session: Uuid,
+    jar: &CookieJar,
 ) -> Result<Option<OffsetDateTime>, sqlx::Error> {
+    let Some(cookie) = jar.get(cookies::CONSOLE) else {
+        return Ok(None);
+    };
     sqlx::query_scalar(
-        "SELECT expires_at FROM app.admin_access WHERE session_id = $1 AND expires_at > now()",
+        "SELECT expires_at FROM app.admin_access
+         WHERE session_id = $1 AND token_hash = $2 AND expires_at > now()",
     )
     .bind(session)
+    .bind(hash_credential(cookie.value()))
     .fetch_optional(&console.pool)
     .await
 }
@@ -175,9 +163,10 @@ pub struct Access {
 pub async fn state(
     State(console): State<Arc<Console>>,
     Superadmin(session): Superadmin,
+    jar: CookieJar,
 ) -> Result<Json<Access>, ApiError> {
     Ok(Json(Access {
-        open_until: open_until(&console, session.id).await?,
+        open_until: open_until(&console, session.id, &jar).await?,
         email: session.email,
     }))
 }
@@ -192,48 +181,57 @@ pub async fn open(
     State(console): State<Arc<Console>>,
     Superadmin(session): Superadmin,
     Json(body): Json<Code>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, CookieJar), ApiError> {
     let mut tx = match console.auth.confirm_totp(&session, &body.code).await {
         Ok(tx) => tx,
         Err(AuthError::Code) => {
-            record(&console, &session, "console.code_rejected").await?;
+            record(&console, &session, "console.code_rejected", json!({})).await?;
             return Err(AuthError::Code.into());
         }
         Err(error) => return Err(error.into()),
     };
+    let token = Token::generate();
     sqlx::query(
-        "INSERT INTO app.admin_access (session_id, tenant_id, expires_at)
-         VALUES ($1, $2, now() + interval '1 hour')
-         ON CONFLICT (session_id) DO UPDATE SET expires_at = EXCLUDED.expires_at",
+        "INSERT INTO app.admin_access (session_id, tenant_id, token_hash, expires_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')
+         ON CONFLICT (session_id) DO UPDATE
+             SET token_hash = EXCLUDED.token_hash, expires_at = EXCLUDED.expires_at",
     )
     .bind(session.id)
     .bind(session.tenant_id)
+    .bind(token.hash())
     .execute(&mut *tx)
     .await?;
     audit::record_for_operator(&mut tx, "console.opened", session.actor(), json!({})).await?;
     tx.commit().await?;
     console.auth.second_factor_accepted(&session).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let cookie = cookies::for_console(token.as_str().to_owned());
+    Ok((StatusCode::NO_CONTENT, CookieJar::new().add(cookie)))
 }
 
 pub async fn close(
     State(console): State<Arc<Console>>,
     Superadmin(session): Superadmin,
 ) -> Result<StatusCode, ApiError> {
-    sqlx::query("DELETE FROM app.admin_access WHERE session_id = $1")
+    let closed = sqlx::query("DELETE FROM app.admin_access WHERE session_id = $1")
         .bind(session.id)
         .execute(&console.pool)
         .await?;
+    if closed.rows_affected() > 0 {
+        record(&console, &session, "console.closed", json!({})).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn record(
+/// For what changes nothing else.
+pub async fn record(
     console: &Console,
     session: &Session,
     action: &'static str,
+    details: Value,
 ) -> Result<(), sqlx::Error> {
     let mut tx = TenantTx::begin(&console.pool, Uuid::nil()).await?;
-    audit::record_for_operator(&mut tx, action, session.actor(), json!({})).await?;
+    audit::record_for_operator(&mut tx, action, session.actor(), details).await?;
     tx.commit().await
 }
 
@@ -261,16 +259,5 @@ mod tests {
         for wrong in ["example.com", "10.0.0.0/33", "192.0.2.1;192.0.2.2"] {
             assert!(wrong.parse::<Allowed>().is_err(), "{wrong}");
         }
-    }
-
-    #[test]
-    fn each_address_has_its_own_limit() {
-        let limiter = Limiter::default();
-        let (a, b) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
-        for _ in 0..PER_MINUTE.get() {
-            limiter.count(a).unwrap();
-        }
-        assert!(limiter.count(a).is_err());
-        limiter.count(b).unwrap();
     }
 }

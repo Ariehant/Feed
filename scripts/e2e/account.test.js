@@ -33,12 +33,12 @@ describe("accounts and settings", () => {
     await page.getByRole("button", { name: "Create account" }).click();
     await page.getByRole("heading", { name: "Confirm your address" }).waitFor();
     await page.goto(await mailedLink(email, "Confirm your email address"));
-    await page.getByRole("heading", { name: "Address confirmed" }).waitFor();
     assert.equal(new URL(page.url()).hash, "", "the token leaves the address bar");
-
-    await signIn(page, { email, password: "not the password" });
+    await page.getByLabel("Password").fill("not the password");
+    await page.getByRole("button", { name: "Finish" }).click();
     await page.getByRole("alert").getByText("Wrong email or password").waitFor();
-    await signIn(page, { email, password });
+    await page.getByLabel("Password").fill(password);
+    await page.getByRole("button", { name: "Finish" }).click();
 
     // Packs need the internet, so this one brings a list.
     await page.getByRole("heading", { name: "What do you follow?" }).waitFor();
@@ -115,6 +115,7 @@ describe("accounts and settings", () => {
 
     // A second factor, from setting it up to signing in with it.
     await member.getByRole("link", { name: "Settings" }).click();
+    await member.getByLabel("Your password").fill(password);
     await member.getByRole("button", { name: "Set up" }).click();
     await member.getByRole("img", { name: "QR code" }).waitFor();
     const secret = await member.locator(".secret code").textContent();

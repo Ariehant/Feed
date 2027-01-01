@@ -3,7 +3,7 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail, ensure};
-use feed_admin::{Allowed, Console, Jobs, Limiter, commands};
+use feed_admin::{Allowed, Console, Jobs, commands, limiter};
 use feed_auth::{Auth, password::BreachList};
 use feed_billing::Shop;
 use feed_common::{config::Env, health, shutdown, telemetry};
@@ -16,8 +16,10 @@ use url::Url;
 const USAGE: &str = "usage:
   feed-admin serve                      serve the console at /admin
   feed-admin healthcheck                ask the running console for its health
-  feed-admin grant-superadmin <email>   promote a verified user; they must then enrol a second factor
+  feed-admin grant-superadmin <email>   promote a verified user; they must have a second factor
   feed-admin revoke-superadmin <email>  make them an ordinary user again
+  feed-admin reset-second-factor <email>
+                                        turn it off for somebody who lost it; be sure who asks
   feed-admin rewrap-keys                re-wrap all tenant keys with the first KEK in the key ring
   feed-admin check-audit                check that nobody changed the audit log; fails if somebody did";
 
@@ -32,7 +34,11 @@ async fn main() -> anyhow::Result<()> {
     }
     if !matches!(
         args[..],
-        ["serve" | "rewrap-keys" | "check-audit"] | ["grant-superadmin" | "revoke-superadmin", _]
+        ["serve" | "rewrap-keys" | "check-audit"]
+            | [
+                "grant-superadmin" | "revoke-superadmin" | "reset-second-factor",
+                _
+            ]
     ) {
         bail!(USAGE);
     }
@@ -43,6 +49,7 @@ async fn main() -> anyhow::Result<()> {
         ["serve"] => serve(&env, &pool).await?,
         ["grant-superadmin", email] => commands::set_superadmin(&pool, email, true).await?,
         ["revoke-superadmin", email] => commands::set_superadmin(&pool, email, false).await?,
+        ["reset-second-factor", email] => commands::reset_second_factor(&pool, email).await?,
         ["rewrap-keys"] => {
             commands::rewrap(&pool, &key_ring(&env)?, Actor::default()).await?;
         }
@@ -83,9 +90,9 @@ async fn serve(env: &Env, pool: &PgPool) -> anyhow::Result<()> {
             public_url.clone(),
         )?,
         ring,
-        shop: Shop::from_env(env, &public_url)?,
+        shop: Shop::without_messages(env, &public_url)?,
         allowed,
-        limiter: Limiter::default(),
+        limiter: limiter(),
         jobs: Jobs::default(),
     };
 

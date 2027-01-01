@@ -57,6 +57,19 @@ async fn do_everything(owner: &mut Browser, host: &str) -> String {
         (Method::DELETE, "/api/model", json!(null), 204),
         (Method::DELETE, "/api/model", json!(null), 204),
         (Method::PUT, "/api/push/email", json!({ "on": true }), 204),
+        (Method::PUT, "/api/push/email", json!({ "on": true }), 204),
+        (
+            Method::PUT,
+            "/api/push/schedule",
+            json!({ "time_zone": "Asia/Tokyo", "hour": 7 }),
+            204,
+        ),
+        (
+            Method::PUT,
+            "/api/push/schedule",
+            json!({ "time_zone": "Asia/Tokyo", "hour": 7 }),
+            204,
+        ),
         (
             Method::PUT,
             "/api/push/webhook",
@@ -109,6 +122,10 @@ async fn the_owner_sees_who_did_what() {
             "push.channel_set",
             json!({ "channel": "webhook", "host": "hook.test" }),
         ),
+        (
+            "push.schedule_changed",
+            json!({ "time_zone": "Asia/Tokyo", "hour": 7 }),
+        ),
         ("push.email_on", json!({})),
         ("model.key_removed", json!({})),
         (
@@ -133,7 +150,7 @@ async fn the_owner_sees_who_did_what() {
         let expected = (action.to_owned(), Some(email.clone()), details);
         assert_eq!(*found, expected);
     }
-    let rest: Vec<_> = found[11..]
+    let rest: Vec<_> = found[12..]
         .iter()
         .map(|(action, email, _)| (action.as_str(), email.is_some()))
         .collect();

@@ -14,7 +14,12 @@ use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Console, access::Operator, commands, jobs::Progress};
+use crate::{
+    Console,
+    access::{Operator, record},
+    commands,
+    jobs::Progress,
+};
 
 const PAGE: i64 = 100;
 
@@ -48,9 +53,15 @@ pub struct Entry {
 /// Newest first.
 pub async fn list(
     State(console): State<Arc<Console>>,
-    _: Operator,
+    Operator(session): Operator,
     Query(wanted): Query<Wanted>,
 ) -> Result<Json<Vec<Entry>>, ApiError> {
+    // Once for each log, not for each page of it. And not for the operator's own,
+    // or looking at it would change it.
+    if wanted.tenant != Some(Uuid::nil()) && wanted.before_seq.is_none() {
+        let details = json!({ "tenant": wanted.tenant });
+        record(&console, &session, "log.viewed", details).await?;
+    }
     let found = sqlx::query_as(
         "SELECT tenant_id, seq, at, actor_kind AS by, actor_email AS email, host(ip) AS ip,
                 action, details, encode(hash, 'hex') AS hash

@@ -112,7 +112,8 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.push_schedule (tenant_id, next_daily_at, next_weekly_at)
          SELECT $1, 'infinity', 'infinity' WHERE $2::uuid IS NOT NULL",
         "INSERT INTO app.alerts (tenant_id, item_id, sent_at) VALUES ($1, $2, now())",
-        "INSERT INTO app.admin_access (session_id, tenant_id, expires_at) VALUES ($2, $1, now())",
+        "INSERT INTO app.admin_access (session_id, tenant_id, token_hash, expires_at)
+         VALUES ($2, $1, uuid_send($2), now())",
         "INSERT INTO app.audit_log (tenant_id, seq, at, actor_kind, action, details, hash)
          VALUES ($1, 1, now(), 'user', 'x.x', '{}', uuid_send($2))",
         "INSERT INTO app.policies (tenant_id, keywords)
@@ -340,7 +341,8 @@ async fn the_pool_is_visible_only_through_own_rows() {
         "SELECT count(app.collect_garbage(1)) WHERE $1::uuid IS NOT NULL",
         "SELECT count(*) FROM app.audit_breaks() WHERE $1::uuid IS NOT NULL",
         "SELECT count(*) FROM app.object_trash WHERE $1::uuid IS NOT NULL",
-        "WITH w AS (INSERT INTO app.admin_access VALUES ($1, $1, now()) RETURNING 1)
+        "WITH w AS (INSERT INTO app.admin_access (session_id, tenant_id, token_hash, expires_at)
+                         VALUES ($1, $1, uuid_send($1), now()) RETURNING 1)
          SELECT count(*) FROM w",
         "SELECT count(*) FROM app.search_queue WHERE $1::uuid IS NOT NULL",
         "SELECT count(app.queue_all_for_search()) WHERE $1::uuid IS NOT NULL",

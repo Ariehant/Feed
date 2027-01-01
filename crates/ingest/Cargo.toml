@@ -9,6 +9,7 @@ publish.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 data-encoding.workspace = true
+encoding_rs.workspace = true
 feed-common.workspace = true
 feed-crypto.workspace = true
 feed-db.workspace = true

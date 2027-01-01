@@ -6,6 +6,14 @@
 	auto_https disable_redirects
 	servers {
 		protocols h1 h2
+		# Whoever sends a request in tiny pieces does not hold a connection for long.
+		timeouts {
+			read_header 10s
+			read_body 30s
+			write 2m
+			idle 2m
+		}
+		max_header_size 32KB
 	}
 }
 
@@ -19,6 +27,10 @@ https://{$FEED_DOMAIN} {
 		-Via
 	}
 	encode zstd gzip
+	# The web process refuses more than 1 MiB. This is so that it need not.
+	request_body {
+		max_size 2MB
+	}
 	@console path /admin /admin/*
 	handle @console {
 		reverse_proxy console:8080

@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test --test-concurrency=1 --test-reporter=spec account.test.js triage.test.js",
+    "test:attack": "node --test --test-reporter=spec attack.test.js",
     "test:console": "node --test --test-reporter=spec console.test.js"
   },
   "dependencies": { "playwright-core": "1.63.0" }

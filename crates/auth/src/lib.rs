@@ -1,6 +1,7 @@
 //! Accounts, sessions and second factors, independent of HTTP.
 
 mod account;
+mod device;
 mod mfa;
 pub mod oauth;
 pub mod password;
@@ -12,13 +13,14 @@ pub mod totp;
 use std::{net::IpAddr, sync::Arc};
 
 use feed_crypto::KeyRing;
-use feed_db::{audit::Actor, keystore::KeyError};
-use feed_mail::MailError;
+use feed_db::{TenantTx, audit::Actor, keystore::KeyError};
+use feed_mail::{Email, MailError};
 use password::{BreachList, Hasher};
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
+pub use device::REMEMBERED;
 pub use mfa::TotpSetup;
 pub use session::{Role, Session, SessionInfo, SignedIn};
 pub use team::{Invitation, Member, Team};
@@ -42,6 +44,11 @@ pub enum AuthError {
     Seats,
     #[error("not allowed")]
     Forbidden,
+    /// This needs a sign-in that was a moment ago.
+    #[error("the sign-in is too long ago")]
+    Stale,
+    #[error("too many passwords are being checked")]
+    Busy,
     #[error("too many attempts; retry in {0} seconds")]
     Throttled(u64),
     #[error("sign-in with the provider failed: {0}")]
@@ -66,6 +73,8 @@ internal!(sqlx::Error, KeyError, MailError, tokio::task::JoinError);
 pub struct Client {
     pub ip: IpAddr,
     pub user_agent: String,
+    /// What [`SignedIn::device`] gave this browser earlier, or nothing.
+    pub device: String,
 }
 
 impl Client {
@@ -111,11 +120,39 @@ impl Auth {
         })
     }
 
+    /// Tells the owner of an account what happened to it, which they may not have
+    /// done themselves.
+    async fn tell_owner(
+        &self,
+        tx: &mut TenantTx,
+        user: Uuid,
+        subject: &str,
+        what: &str,
+    ) -> Result<(), AuthError> {
+        let to = sqlx::query_scalar("SELECT email FROM app.users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&mut **tx)
+            .await?;
+        let body = format!(
+            "{what}\n\nIf that was you, there is nothing to do. If not, choose a new \
+             password at {} now, which signs out everybody else.\n",
+            self.page("/forgot-password")
+        );
+        let subject = subject.to_owned();
+        feed_mail::enqueue(tx, &self.ring, &Email { to, subject, body }).await?;
+        Ok(())
+    }
+
+    fn page(&self, path: &str) -> Url {
+        let mut url = self.public_url.clone();
+        url.set_path(path);
+        url
+    }
+
     /// The token goes in the fragment, which browsers send neither to the server
     /// nor in `Referer`, so it stays out of logs.
     fn link(&self, path: &str, token: &str) -> String {
-        let mut url = self.public_url.clone();
-        url.set_path(path);
+        let mut url = self.page(path);
         url.set_fragment(Some(&format!("token={token}")));
         url.into()
     }

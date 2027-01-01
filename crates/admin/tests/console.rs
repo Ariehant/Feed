@@ -14,7 +14,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode, header},
     routing::get,
 };
-use feed_admin::{Console, Jobs, Limiter, commands};
+use feed_admin::{Console, Jobs, commands, limiter};
 use feed_auth::{Auth, password::BreachList, totp};
 use feed_billing::Shop;
 use feed_common::config::Env;
@@ -105,7 +105,7 @@ impl World {
             ),
             shop: Some(stripe(log.clone()).await),
             allowed: format!("{OFFICE}, 198.51.100.0/24").parse().unwrap(),
-            limiter: Limiter::default(),
+            limiter: limiter(),
             jobs: Jobs::default(),
         };
         Self {
@@ -135,6 +135,7 @@ impl World {
             person,
             token: token.as_str().to_owned(),
             csrf: "token".to_owned(),
+            opened: Mutex::default(),
             ip: OFFICE.to_owned(),
         }
     }
@@ -195,6 +196,8 @@ struct Visitor {
     token: String,
     csrf: String,
     ip: String,
+    /// The cookie that came with opening the console.
+    opened: Mutex<String>,
 }
 
 #[derive(Debug)]
@@ -226,7 +229,11 @@ impl Visitor {
             .header("x-forwarded-for", &self.ip)
             .header(
                 header::COOKIE,
-                format!("__Host-session={}; __Host-csrf=token", self.token),
+                format!(
+                    "__Host-session={}; __Host-csrf=token; {}",
+                    self.token,
+                    self.opened.lock().unwrap()
+                ),
             )
             .header("x-csrf-token", &self.csrf)
             .header(header::CONTENT_TYPE, "application/json")
@@ -239,6 +246,11 @@ impl Visitor {
             .await
             .unwrap()
             .into_parts();
+        if let Some(cookie) = parts.headers.get(header::SET_COOKIE) {
+            let (pair, attributes) = cookie.to_str().unwrap().split_once("; ").unwrap();
+            assert_eq!(attributes, "HttpOnly; SameSite=Strict; Secure; Path=/admin");
+            pair.clone_into(&mut self.opened.lock().unwrap());
+        }
         let body = to_bytes(body, usize::MAX).await.unwrap();
         Reply {
             status: parts.status,
@@ -411,6 +423,65 @@ async fn nobody_gets_in_without_all_that_is_needed() {
             .await
             .expect_error(status, code);
     }
+}
+
+/// The web process sees the session of everybody, also of a superadmin.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_stolen_session_does_not_open_the_console() {
+    let world = World::new().await;
+    let admin = world.operator().await;
+    let cookie = std::mem::take(&mut *admin.opened.lock().unwrap());
+    for wrong in ["", "__Secure-console=made-up"] {
+        wrong.clone_into(&mut admin.opened.lock().unwrap());
+        assert_eq!(admin.get("/state").await["open_until"], Value::Null);
+        let reply = admin.send("/api/tenants", None).await;
+        reply.expect_error(StatusCode::FORBIDDEN, "locked");
+    }
+    *admin.opened.lock().unwrap() = cookie;
+    admin.get("/tenants").await;
+    // It is over as soon as its owner locks it.
+    admin
+        .post("/close", json!({}))
+        .await
+        .expect(StatusCode::NO_CONTENT);
+    admin
+        .send("/api/tenants", None)
+        .await
+        .expect_error(StatusCode::FORBIDDEN, "locked");
+}
+
+/// Or whoever runs the web process could run scripts in the console.
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn the_console_serves_all_that_it_runs() {
+    let world = World::new().await;
+    let admin = world.visitor("superadmin").await;
+    let mut seen = vec![String::new()];
+    let mut next = 0;
+    while let Some(path) = seen.get(next).cloned() {
+        next += 1;
+        let reply = admin.send(&path, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}");
+        let base = url::Url::parse(&format!("https://feed.test/admin{path}")).unwrap();
+        for quoted in reply.text.split('"') {
+            if quoted.contains(['\n', ' ', '$', '{'])
+                || ![".js", ".css"].iter().any(|end| quoted.ends_with(end))
+            {
+                continue;
+            }
+            let target = base.join(quoted).unwrap();
+            let path = target.path().strip_prefix("/admin").unwrap_or_else(|| {
+                panic!("{path} uses {target}, which the web process serves");
+            });
+            if !seen.iter().any(|known| known == path) {
+                seen.push(path.to_owned());
+            }
+        }
+    }
+    assert!(seen.len() >= 6, "{seen:?}");
+    let reply = admin.send("/assets/main.js", None).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -751,6 +822,12 @@ async fn the_log_goes_on_page_by_page() {
         .map(|e| e["seq"].clone())
         .collect();
     assert_eq!(seqs, [2, 1]);
+    // Looking leaves a trace, too, in the operator's log.
+    let whom = json!({ "tenant": one.tenant });
+    admin.get(&format!("/tenants/{}", one.tenant)).await;
+    admin.expect_entry("tenant.viewed", whom.clone()).await;
+    admin.get(&format!("/audit?tenant={}", one.tenant)).await;
+    admin.expect_entry("log.viewed", whom).await;
     // Everybody's, newest first, goes on where a page ends.
     let first = admin.get("/audit").await;
     let first = first.as_array().unwrap();
@@ -875,6 +952,11 @@ async fn the_role_is_given_and_taken_on_the_command_line() {
             .is_err()
     );
     assert_eq!(role().await, "superadmin");
+    let reset = commands::reset_second_factor(&world.pool, email).await;
+    assert!(
+        reset.is_err(),
+        "the password alone would be worth the console"
+    );
     let reply = one.send("/api/state", None).await;
     reply.expect_error(StatusCode::UNAUTHORIZED, "not_signed_in");
     commands::set_superadmin(&world.pool, email, false)
@@ -886,6 +968,16 @@ async fn the_role_is_given_and_taken_on_the_command_line() {
             .await
             .is_err()
     );
+    // Without a second factor, the password alone would be worth the console.
+    commands::reset_second_factor(&world.pool, email)
+        .await
+        .unwrap();
+    for refused in [
+        commands::reset_second_factor(&world.pool, email).await,
+        commands::set_superadmin(&world.pool, email, true).await,
+    ] {
+        assert!(refused.is_err());
+    }
 
     let actions: Vec<(String, Option<Uuid>)> =
         sqlx::query_as("SELECT action, actor FROM app.audit_log WHERE tenant_id = $1 ORDER BY seq")
@@ -897,7 +989,8 @@ async fn the_role_is_given_and_taken_on_the_command_line() {
         actions,
         [
             ("superadmin.granted".to_owned(), None),
-            ("superadmin.revoked".to_owned(), None)
+            ("superadmin.revoked".to_owned(), None),
+            ("second_factor.reset".to_owned(), None)
         ]
     );
 }

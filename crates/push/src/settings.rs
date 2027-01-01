@@ -219,17 +219,18 @@ pub async fn remove(tx: &mut TenantTx, channel: Channel) -> Result<bool, PushErr
 ///
 /// # Errors
 /// If the plan does not include it.
-pub async fn set_email(tx: &mut TenantTx, user: Uuid, on: bool) -> Result<(), PushError> {
+pub async fn set_email(tx: &mut TenantTx, user: Uuid, on: bool) -> Result<bool, PushError> {
     if on {
         check_plan(tx, Channel::Email).await?;
         ensure_schedule(tx).await?;
     }
-    sqlx::query("UPDATE app.users SET push_email = $2 WHERE id = $1")
-        .bind(user)
-        .bind(on)
-        .execute(&mut **tx)
-        .await?;
-    Ok(())
+    let changed =
+        sqlx::query("UPDATE app.users SET push_email = $2 WHERE id = $1 AND push_email <> $2")
+            .bind(user)
+            .bind(on)
+            .execute(&mut **tx)
+            .await?;
+    Ok(changed.rows_affected() > 0)
 }
 
 /// What browsers call some time zones, which Debian's tzdata does not know any
@@ -259,7 +260,11 @@ pub const FORMER_ZONES: [(&str, &str); 18] = [
 ///
 /// # Errors
 /// If there is no such time zone or hour.
-pub async fn set_schedule(tx: &mut TenantTx, time_zone: &str, hour: i16) -> Result<(), PushError> {
+pub async fn set_schedule(
+    tx: &mut TenantTx,
+    time_zone: &str,
+    hour: i16,
+) -> Result<bool, PushError> {
     let time_zone = FORMER_ZONES
         .iter()
         .find(|(former, _)| *former == time_zone)
@@ -273,18 +278,19 @@ pub async fn set_schedule(tx: &mut TenantTx, time_zone: &str, hour: i16) -> Resu
     if !known || !(0..=23).contains(&hour) {
         return Err(PushError::Schedule);
     }
-    sqlx::query(
-        "INSERT INTO app.push_schedule (tenant_id, time_zone, hour, next_daily_at, next_weekly_at)
+    let changed = sqlx::query(
+        "INSERT INTO app.push_schedule AS s (tenant_id, time_zone, hour, next_daily_at, next_weekly_at)
          VALUES ($1, $2, $3, app.next_digest($2, $3, false), app.next_digest($2, $3, true))
          ON CONFLICT (tenant_id) DO UPDATE SET time_zone = EXCLUDED.time_zone, hour = EXCLUDED.hour,
-             next_daily_at = EXCLUDED.next_daily_at, next_weekly_at = EXCLUDED.next_weekly_at",
+             next_daily_at = EXCLUDED.next_daily_at, next_weekly_at = EXCLUDED.next_weekly_at
+             WHERE (s.time_zone, s.hour) <> (EXCLUDED.time_zone, EXCLUDED.hour)",
     )
     .bind(tx.tenant())
     .bind(time_zone)
     .bind(hour)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    Ok(changed.rows_affected() > 0)
 }
 
 /// Sends a test over a channel.

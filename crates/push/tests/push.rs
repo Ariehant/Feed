@@ -717,6 +717,10 @@ async fn tests_schedules_and_plans_are_checked() {
 
     // A new topic replaces the old one, and what is removed gets nothing.
     let topic = tenant.topic().await;
+    let mut tx = tenant.begin().await;
+    let again = settings::test(&mut tx, Channel::Ntfy).await;
+    assert!(matches!(again, Err(PushError::TooSoon)), "{again:?}");
+    drop(tx);
     tenant.item("a", 1).await;
     assert_eq!(world.push().await[0].json()["topic"], topic);
     tenant.item("b", 1).await;

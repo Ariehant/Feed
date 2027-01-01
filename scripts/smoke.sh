@@ -151,7 +151,8 @@ login() { api POST /login "$(jq --null-input --arg e "$email" --arg p "$1" '{ema
 csrf=$(api GET /csrf | jq --raw-output .token)
 api POST /signup "$(jq --null-input --arg e "$email" --arg p "$password" '{email: $e, password: $p}')"
 token=$(mailed_token "Confirm your email address")
-api POST /verify-email "{\"token\": \"$token\"}"
+api POST /verify-email "$(jq --null-input --arg t "$token" --arg p "$password" '{token: $t, password: $p}')" >/dev/null
+api POST /logout
 login "$password" >/dev/null
 [[ $(api GET /me | jq --raw-output .email) == "$email" ]] || fail "login did not work"
 pass "signup, emailed link and login work"
@@ -252,11 +253,30 @@ if grep --quiet --fixed-strings -e "$topic" -e "$password" -e "$(jq --raw-output
 fi
 pass "no secrets in the database"
 
+# From one container to another, as somebody who took over the first would go.
+# reaches <service> <host> <port>
+reaches() {
+    docker run --rm --network "container:$(compose ps --quiet "$1")" --entrypoint nc feed-smoke-caddy \
+        -z -w 2 "$2" "$3" >/dev/null 2>&1
+}
+for path in "web pgbouncer 6432" "worker pgbouncer 6432" "console postgres 5432"; do
+    read -r from to port <<<"$path"
+    reaches "$from" "$to" "$port" || fail "$from does not reach $to:$port"
+done
+for path in "web worker 8080" "web console 8080" "web postgres 5432" "web mail 1025" "worker web 8080" \
+    "worker console 8080" "worker caddy 443" "worker postgres 5432" "console web 8080" \
+    "search worker 8080" "caddy pgbouncer 6432" "caddy postgres 5432" "caddy search 7700"; do
+    read -r from to port <<<"$path"
+    if reaches "$from" "$to" "$port"; then fail "$from reaches $to:$port"; fi
+done
+pass "a service reaches only the others that it needs"
+
 # The app itself, in a browser that trusts exactly this server's key.
 npm --prefix scripts/e2e ci --ignore-scripts --no-audit --no-fund --silent
 spki=$(tls -tls1_2 | openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
 browser_tests() {
     E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAIL=$email E2E_PASSWORD=$password \
+        E2E_TOTP=${totp_secret:-} E2E_RECOVERY=${recovery:-} \
         NODE_EXTRA_CA_CERTS=$work/ca.crt NO_PROXY=localhost,127.0.0.1 \
         npm --prefix scripts/e2e run "$1" >"$work/e2e" 2>&1 || fail "$(<"$work/e2e")"
 }
@@ -271,20 +291,36 @@ compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewra
 printf '%s\n' "$new_key" >"$FEED_SECRETS_DIR/kek"
 # Docker's own addresses, one of which the proxy sees.
 export FEED_ADMIN_ALLOW=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
-compose up --detach --wait --force-recreate web worker console 2>/dev/null
+COMPOSE_PROJECT_NAME=feed-smoke COMPOSE_FILE=$(IFS=:; set -- "${files[@]}"; printf %s "$*" | sed 's/^-f://; s/:-f:/:/g') \
+    scripts/rotate-db-passwords.sh >"$work/rotate" 2>&1 || fail "$(<"$work/rotate")"
 wait_for_status 200
 api POST /password/forgot "{\"email\": \"$email\"}"
 token=$(mailed_token "Reset your password")
 password=$(openssl rand -hex 16)
 api POST /password/reset "$(jq --null-input --arg t "$token" --arg p "$password" '{token: $t, password: $p}')"
 login "$password" >/dev/null
-pass "tenant data survives rotation of the master key"
+pass "tenant data survives rotation of the master key and all database passwords"
 
+# While the console can be reached, too.
+browser_tests test:attack
+compose logs web console search postgres pgbouncer caddy objects feeds model stripe ntfy mail >"$work/logs" 2>&1
+if grep --quiet ssrf-marker "$work/logs"; then fail "the worker asked for something inside"; fi
+pass "attacks from outside fail: $(sed -n 's/^ℹ pass //p' "$work/e2e") tests"
+
+if compose run --rm admin grant-superadmin "$email" >/dev/null 2>&1; then fail "a superadmin without a second factor"; fi
+# totp <secret>: the code of this moment (RFC 6238).
+totp() {
+    local mac offset
+    mac=$(printf '%b' "$(printf '%016x' "$(($(date +%s) / 30))" | sed 's/../\\x&/g')" |
+        openssl dgst -sha1 -mac HMAC -macopt "hexkey:$(base32 --decode <<<"$1" | od -An -v -tx1 | tr -d ' \n')" | sed 's/.* //')
+    offset=$((16#${mac:39:1} * 2))
+    printf '%06d' "$(((16#${mac:offset:8} & 0x7fffffff) % 1000000))"
+}
+totp_secret=$(api POST /totp/setup "{\"password\": \"$password\"}" | jq --raw-output .secret)
+recovery=$(api POST /totp/enable "{\"code\": \"$(totp "$totp_secret")\"}" | jq --raw-output '.recovery_codes[0]')
 compose run --rm admin grant-superadmin "$email" >"$work/grant" 2>&1 || fail "$(<"$work/grant")"
 if api GET /me >/dev/null 2>&1; then fail "promotion left a session alive"; fi
-login "$password" >/dev/null
-[[ $(api GET /me | jq .totp_enrolment_required) == true ]] || fail "superadmin without a second factor"
-pass "a new superadmin must enrol a second factor"
+pass "only an account with a second factor becomes a superadmin"
 
 # The server removes directories that are empty.
 originals() { compose exec -T objects find /data/feed -type f '(' -path '*/raw/*' -o -path '*/warc/*' ')' | sort; }

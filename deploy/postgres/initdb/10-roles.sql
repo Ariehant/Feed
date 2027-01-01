@@ -28,6 +28,14 @@ ALTER ROLE feed_web        SET search_path = app;
 ALTER ROLE feed_worker     SET search_path = app;
 ALTER ROLE feed_superadmin SET search_path = app;
 
+-- Nobody can keep the database busy, or a transaction open, for ever.
+ALTER ROLE feed_web        SET statement_timeout = '15s';
+ALTER ROLE feed_web        SET idle_in_transaction_session_timeout = '30s';
+ALTER ROLE feed_worker     SET statement_timeout = '5min';
+ALTER ROLE feed_worker     SET idle_in_transaction_session_timeout = '2min';
+ALTER ROLE feed_superadmin SET statement_timeout = '30min';
+ALTER ROLE feed_superadmin SET idle_in_transaction_session_timeout = '5min';
+
 CREATE DATABASE feed OWNER feed_migrator;
 REVOKE ALL ON DATABASE feed FROM PUBLIC;
 GRANT CONNECT ON DATABASE feed TO feed_web, feed_worker, feed_superadmin, feed_pgbouncer;

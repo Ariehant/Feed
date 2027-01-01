@@ -37,6 +37,8 @@ const MESSAGES = {
   opml_too_large: "This file is too large. Up to 1 MiB and 5000 feeds work.",
   plan: "Your plan does not include this.",
   not_found: "It no longer exists.",
+  busy: "Many people are signing in right now. Try again in a moment.",
+  sign_in_again: "To change this, sign in again first.",
   search_unavailable: "Search is not available right now. The inbox still works.",
 };
 

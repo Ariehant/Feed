@@ -7,10 +7,10 @@ services:
     command: ["postgres", "-c", "fsync=off"]
   pgbouncer:
     ports: ["127.0.0.1:${FEED_TEST_POOL_PORT:-56432}:6432"]
-    networks: [data, pool, host-access]
+    networks: [data, pool_web, pool_worker, host-access]
   search:
     ports: ["127.0.0.1:${FEED_TEST_SEARCH_PORT:-57700}:7700"]
-    networks: [search, host-access]
+    networks: [search_web, search_worker, host-access]
   # Stripe's own stand-in: knows its API, but remembers nothing.
   stripe:
     image: stripe/stripe-mock:v0.208.0@sha256:ecaee43a151c7313ada1c02db1ef299da6b0d1cee8f0b9414a8ac1df980c5dbf

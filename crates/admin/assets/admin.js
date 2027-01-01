@@ -1,8 +1,9 @@
-// The operator's console. Shares its building blocks with the app.
+// The operator's console. Shares its building blocks with the app, but all of it
+// comes from the console's own process.
 
-import { api as call } from "/assets/api.js";
-import { auditTable } from "/assets/audit.js";
-import { ago, button, confirm, field, form, h, number, replace, toast } from "/assets/dom.js";
+import { api as call } from "./assets/api.js";
+import { auditTable } from "./assets/audit.js";
+import { ago, button, confirm, field, form, h, number, replace, toast } from "./assets/dom.js";
 
 const MESSAGES = {
   not_found: "It no longer exists, or you may not see it.",
@@ -31,6 +32,7 @@ const root = document.getElementById("app");
 let me = null;
 let frame = null;
 let visit = 0;
+let closing;
 
 async function api(method, path, body) {
   try {
@@ -55,6 +57,9 @@ async function show() {
   const [name, page] = PAGES[pathname] ?? PAGES["/admin"];
   try {
     me = await get("/state");
+    clearTimeout(closing);
+    // What is on the screen goes when the hour is over, not only what comes next.
+    if (me.open_until) closing = setTimeout(show, Math.max(new Date(me.open_until) - Date.now(), 0) + 1000);
     if (!me.open_until) return alone("Console", unlock());
     const node = await page(new URLSearchParams(search));
     if (mine !== visit) return;

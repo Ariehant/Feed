@@ -31,9 +31,13 @@ impl<S: Sync> FromRequestParts<S> for ClientInfo {
             .headers
             .get(header::USER_AGENT)
             .map_or_default(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
+        let device = CookieJar::from_headers(&parts.headers)
+            .get(cookies::DEVICE)
+            .map_or_default(|cookie| cookie.value().to_owned());
         Ok(Self(Client {
             ip: forwarded_ip(&parts.headers).unwrap_or(peer),
             user_agent,
+            device,
         }))
     }
 }
@@ -57,8 +61,13 @@ impl FromRequestParts<Arc<AppState>> for AnySession {
     ) -> Result<Self, ApiError> {
         let jar = CookieJar::from_headers(&parts.headers);
         let cookie = jar.get(cookies::SESSION).ok_or(ApiError::NotSignedIn)?;
-        let session = state.auth.authenticate(cookie.value()).await?;
+        // An open page asks for this by itself. If it counted, a session that was left
+        // open somewhere would never end.
+        let in_use = parts.uri.path() != "/api/overview";
+        let session = state.auth.authenticate(cookie.value(), in_use).await?;
         let mut session = session.ok_or(ApiError::NotSignedIn)?;
+        tracing::Span::current().record("tenant", tracing::field::display(session.tenant_id));
+        state.limits.count_tenant(session.tenant_id)?;
         let Ok(ClientInfo(client)) = ClientInfo::from_request_parts(parts, state).await;
         session.ip = Some(client.ip);
         Ok(Self(session))
@@ -155,6 +164,9 @@ impl FromRequestParts<Arc<AppState>> for Manager {
         let Authenticated(session) = Authenticated::from_request_parts(parts, state).await?;
         if !session.manages() {
             return Err(AuthError::Forbidden.into());
+        }
+        if !parts.method.is_safe() {
+            state.limits.count_change(session.tenant_id)?;
         }
         Ok(Self(session))
     }

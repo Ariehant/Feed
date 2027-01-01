@@ -32,6 +32,8 @@ report "base images must be pinned by digest" "$(
         }' "$f"
     done
 )"
+report "Dockerfiles must not name a syntax image, which would run unpinned code" \
+    "$(search '^# *syntax *=' "${dockerfiles[@]}")"
 report "Dockerfiles must not fetch code at build time with curl, wget or ADD <url>" \
     "$(search '\b(curl|wget)\b|^ADD +(--[^ ]+ +)*https?:' "${dockerfiles[@]}")"
 
