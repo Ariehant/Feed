@@ -28,6 +28,11 @@ const MESSAGES = {
   keywords: "Up to 100 keywords, each with 2 to 64 letters and digits.",
   model: "Enter the name of the model.",
   api_key: "This does not look like an API key.",
+  https_only: "Use a public https address.",
+  schedule: "Choose a time zone and an hour.",
+  too_soon: "A test was sent a moment ago. Wait a little.",
+  opml: "This is not an OPML file.",
+  opml_too_large: "This file is too large. Up to 1 MiB and 5000 feeds work.",
   plan: "Your plan does not include this.",
   not_found: "It no longer exists.",
   search_unavailable: "Search is not available right now. The inbox still works.",
@@ -58,10 +63,11 @@ async function csrfToken() {
 export async function api(method, path, body, retried = false) {
   const headers = { accept: "application/json" };
   if (method !== "GET") headers["x-csrf-token"] = await csrfToken();
-  if (body !== undefined) headers["content-type"] = "application/json";
+  const file = body instanceof Blob;
+  if (body !== undefined) headers["content-type"] = file ? "application/xml" : "application/json";
   let reply;
   try {
-    reply = await fetch(path, { method, headers, body: body && JSON.stringify(body) });
+    reply = await fetch(path, { method, headers, body: file ? body : body && JSON.stringify(body) });
   } catch {
     throw new ApiError("offline");
   }

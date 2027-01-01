@@ -275,7 +275,7 @@ async fn totp_setup(
     }))
 }
 
-fn draw_qr(text: &str) -> Result<(usize, String), ApiError> {
+pub(crate) fn draw_qr(text: &str) -> Result<(usize, String), ApiError> {
     const QUIET: usize = 4;
     let code = QrCode::new(text).map_err(|error| AuthError::Internal(error.to_string().into()))?;
     let width = code.width();

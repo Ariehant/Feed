@@ -1,7 +1,7 @@
 //! Background worker: polls feeds, delivers items, processes webhooks, classifies
 //! and scores items, keeps the search index up to date, follows subscriptions to
-//! paid plans, sends queued email and deletes expired rows. It serves `/healthz`
-//! on its loopback interface only.
+//! paid plans, sends notifications and queued email, and deletes expired rows. It
+//! serves `/healthz` on its loopback interface only.
 
 use std::{
     net::SocketAddr,
@@ -19,6 +19,7 @@ use feed_db::DbConfig;
 use feed_fetch::Fetcher;
 use feed_ingest::{Ingest, Queue, Store};
 use feed_mail::{Sender, SmtpConfig, SmtpSecurity};
+use feed_push::Pusher;
 use feed_search::Indexer;
 use secrecy::ExposeSecret;
 use sqlx::PgPool;
@@ -58,6 +59,7 @@ async fn main() -> anyhow::Result<()> {
     let ingest = Arc::new(ingest(&env, pool.clone(), ring.clone())?);
     let indexer = Arc::new(Indexer::from_env(&env, pool.clone())?);
     let billing = Sync::from_env(&env, pool.clone())?;
+    let pusher = Arc::new(Pusher::from_env(&env, pool.clone(), ring.clone())?);
     let model = Model::from_env(&env)?;
     if model.is_none() {
         tracing::warn!(
@@ -90,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
         jobs.spawn(classifier.clone().run(work, slots, stopping.clone()));
     }
     jobs.spawn(indexer.run(stopping.clone()));
+    jobs.spawn(pusher.run(stopping.clone()));
     jobs.spawn(purge_expired(pool.clone(), stopping.clone()));
     if let Some(billing) = billing {
         jobs.spawn(billing.run(stopping.clone()));

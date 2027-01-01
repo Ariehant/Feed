@@ -9,6 +9,7 @@ base="https://localhost:$FEED_HTTPS_PORT"
 export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
 export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
 export FEED_MODEL_ENDPOINT=http://model:8000/v1 FEED_MODEL_NAME=smoke-model FEED_MODEL_CONTEXT_TOKENS=8192
+export FEED_NTFY_URL=http://ntfy:8080
 export FEED_STRIPE_PRODUCT_PRO=prod_pro FEED_STRIPE_PRODUCT_TEAM=prod_team
 files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
@@ -38,7 +39,7 @@ wait_for_status() {
 # Prints the name of the first secret that occurs in a file.
 find_secret() {
     local name
-    for name in "$FEED_SECRETS_DIR"/{db_*,kek,s3_secret_access_key,search_master_key,search_key,stripe_*}; do
+    for name in "$FEED_SECRETS_DIR"/{db_*,kek,s3_secret_access_key,search_master_key,search_key,stripe_*,ntfy_token}; do
         if grep --quiet --fixed-strings -- "$(cut -d: -f2 "$name")" "$1"; then
             basename "$name"
             return 0
@@ -79,9 +80,23 @@ chmod u+w "$FEED_SECRETS_DIR"/*
 for name in stripe_key stripe_read_key stripe_webhook_secret; do
     openssl rand -hex 32 >"$FEED_SECRETS_DIR/$name"
 done
+printf 'tk_%s' "$(openssl rand -hex 16 | cut -c 1-29)" >"$FEED_SECRETS_DIR/ntfy_token"
+: >"$FEED_SECRETS_DIR/ntfy_config"
 down
 compose --profile admin build
-compose up --detach --wait web worker search caddy mail objects feeds model stripe
+# Its password is thrown away. Only the token is used.
+hash=$(openssl rand -hex 16 | compose run --rm --no-deps --no-TTY feeds caddy hash-password 2>/dev/null)
+cat >"$FEED_SECRETS_DIR/ntfy_config" <<EOF
+base-url: http://ntfy:8080
+listen-http: ":8080"
+auth-file: /state/user.db
+auth-default-access: read-only
+auth-users: ["feed:$hash:user"]
+auth-access: ["feed:feed-*:write-only"]
+auth-tokens: ["feed:$(<"$FEED_SECRETS_DIR/ntfy_token")"]
+EOF
+chmod 0444 "$FEED_SECRETS_DIR"/ntfy_*
+compose up --detach --wait web worker search caddy mail objects feeds model stripe ntfy
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -142,6 +157,23 @@ wait_for() {
     done
     fail "$1: $(api GET "$2")"
 }
+topic=$(api POST /api/push/ntfy | jq --raw-output .name)
+# pushed <what> <jq filter>: waits until a message to the topic matches.
+pushed() {
+    for _ in {1..30}; do
+        compose exec -T ntfy wget -qO- "http://127.0.0.1:8080/$topic/json?poll=1" |
+            jq --slurp --exit-status "any(.[]; $2)" >/dev/null && return
+        sleep 1
+    done
+    fail "$1"
+}
+api POST /api/push/ntfy/test '{}' >/dev/null
+pushed "the test message did not arrive" '.title == "Push works"'
+if compose exec -T ntfy wget -qO- --post-data x "http://127.0.0.1:8080/$topic" >/dev/null 2>&1; then
+    fail "the ntfy server takes messages without the token"
+fi
+pass "a test push arrives at the ntfy server, $((SECONDS - signed_up_at)) s after signup"
+
 api POST /api/feeds '{"url": "http://feeds.example.com/feed.xml"}' >/dev/null
 api POST /api/feeds '{"url": "http://inside.example.com/feed.xml"}' >/dev/null
 wait_for "the item did not arrive" /api/items \
@@ -160,6 +192,8 @@ took=$((SECONDS - signed_up_at))
 ((took < 180)) || fail "the first classified item took $took s"
 [[ $(compose logs model | grep --count '"uri":"/v1/chat/completions"') == 1 ]] || fail "not exactly one model call"
 [[ $(api GET /api/model | jq .calls_today) == 1 ]] || fail "the call was not counted"
+api POST /api/onboarding '{}'
+[[ $(api GET /api/overview | jq '[.onboarding, .samples] == [false, false]') == true ]] || fail "samples among real items"
 pass "the first classified item arrives $took s after signup (budget 180)"
 
 wait_for "a private address was not refused" /api/feeds \
@@ -176,6 +210,8 @@ curl --noproxy '*' --silent --fail --max-time 20 --cacert "$work/ca.crt" --data-
     fail "a signed document was refused"
 wait_for "the pushed item did not arrive" /api/items 'any(.[]; .title == "Pushed item")'
 pass "a signed webhook document is delivered"
+pushed "the P1 item was not pushed" '.title == "P1: Pushed item" and (.click | contains("/app/item?id="))'
+pass "a P1 item is pushed"
 
 wait_for "the item is not found by search" "/api/search?q=smoke%20advisory" 'any(.[]; .title == "Smoke advisory")'
 pass "search finds the item"
@@ -200,6 +236,14 @@ stripe_event() {
 [[ $(stripe_event "$(<"$FEED_SECRETS_DIR/stripe_webhook_secret")") == 204 ]] || fail "a message from Stripe was refused"
 wait_for "the plan did not follow the payment" /api/plan '.name == "team" and .payment.subscribed and .limits.seats == 10'
 pass "an order leads to the paid plan, a forged message does not"
+
+# Everything secret that the database has is encrypted or hashed.
+compose exec -T postgres pg_dump --username postgres feed >"$work/dump"
+if leak=$(find_secret "$work/dump"); then fail "$leak is in the database"; fi
+if grep --quiet --fixed-strings -e "$topic" -e "$password" -e "$(jq --raw-output .secret <<<"$hook")" "$work/dump"; then
+    fail "a topic, password or webhook key is in the database"
+fi
+pass "no secrets in the database"
 
 # The app itself, in a browser that trusts exactly this server's key.
 npm --prefix scripts/e2e ci --ignore-scripts --no-audit --no-fund --silent
@@ -232,7 +276,7 @@ pass "a new superadmin must enrol a second factor"
 
 compose logs >"$work/logs" 2>&1
 if leak=$(find_secret "$work/logs"); then fail "$leak is in the logs"; fi
-if grep --quiet --fixed-strings -e "$old_key" -e "$token" -e "$password" -e "$email" "$work/logs"; then
+if grep --quiet --fixed-strings -e "$topic" -e "$old_key" -e "$token" -e "$password" -e "$email" "$work/logs"; then
     fail "a token, password or address is in the logs"
 fi
 pass "no credentials or addresses in logs"

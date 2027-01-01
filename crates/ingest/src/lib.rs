@@ -1,10 +1,12 @@
 //! The shared fetch pool: polls each feed once for all its subscribers, stores
 //! what is new, and delivers it to their inboxes.
 
-mod adapter;
+pub mod adapter;
 pub mod inbox;
 mod item;
 mod limits;
+pub mod opml;
+pub mod packs;
 mod poll;
 mod queue;
 mod save;

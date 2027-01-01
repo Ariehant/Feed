@@ -30,6 +30,10 @@ use uuid::Uuid;
 /// Claiming works on the whole pool, so these tests take turns.
 static TURN: AsyncMutex<()> = AsyncMutex::const_new(());
 
+/// Without the samples that come with the schema.
+const ITEMS: &str = "app.items WHERE title NOT LIKE 'Sample:%'";
+const ENTRIES: &str = "app.feed_items WHERE feed_id <> '00000000-0000-4000-8000-000000000000'";
+
 type Pages = Arc<Mutex<HashMap<String, String>>>;
 
 struct World {
@@ -115,8 +119,9 @@ impl World {
         let turn = TURN.lock().await;
         let mut db = connect("postgres").await;
         for sql in [
-            "DELETE FROM app.feeds",
-            "DELETE FROM app.items",
+            "DELETE FROM app.feeds WHERE url <> 'sample:'",
+            "DELETE FROM app.items WHERE title NOT LIKE 'Sample:%'",
+            "DELETE FROM app.item_usage",
             "DELETE FROM pgmq.q_fanout",
             "DELETE FROM pgmq.q_webhook",
         ] {
@@ -302,7 +307,8 @@ async fn a_feed_is_fetched_once_for_all_its_subscribers() {
 
     // The original is kept byte for byte, and so is the whole response.
     let (raw_key, warc_key): (String, String) = sqlx::query_as(
-        "SELECT i.body_raw_key, f.warc_key FROM app.items i JOIN app.feed_items f ON item_id = i.id",
+        "SELECT i.body_raw_key, f.warc_key FROM app.items i JOIN app.feed_items f ON item_id = i.id
+         WHERE i.body_raw_key IS NOT NULL",
     )
     .fetch_one(&mut connect("postgres").await)
     .await
@@ -498,7 +504,7 @@ async fn a_poll_that_lost_its_lease_saves_nothing() {
     let fast = other.claim(16).await.unwrap().remove(0);
     world.ingest.poll(slow).await;
     assert_eq!(tenant.delivered().await, 0);
-    assert_eq!(count("app.feed_items").await + count("app.items").await, 0);
+    assert_eq!(count(ENTRIES).await + count(ITEMS).await, 0);
     other.poll(fast).await;
     assert_eq!(tenant.delivered().await, 1);
 }
@@ -534,7 +540,7 @@ async fn nobody_can_plant_content_under_anothers_link() {
     reader.subscribe("http://mirror.test/").await;
     world.poll_due().await;
     assert_eq!(reader.inbox().await[0].id, inbox[0].id);
-    assert_eq!(count("app.items").await, 2);
+    assert_eq!(count(ITEMS).await, 2);
 }
 
 #[tokio::test]
@@ -642,14 +648,15 @@ async fn a_first_poll_keeps_the_newest_and_later_bursts_lose_nothing() {
     tenant.subscribe("http://many.test/").await;
     world.poll_due().await;
     assert_eq!(tenant.delivered().await, 50);
-    assert_eq!(count("app.feed_items").await, 120);
+    assert_eq!(count(ENTRIES).await, 120);
 
     // More than one batch, which takes several polls a minute apart.
     world.publish("many.test/", many(120 + 2500));
     for done in [1000, 2000, 2500] {
         world.poll_all().await;
         assert_eq!(tenant.delivered().await, 50 + done);
-        let soon = "app.feeds WHERE next_fetch_at < now() + interval '61 seconds'";
+        let soon =
+            "app.feeds WHERE host = 'many.test' AND next_fetch_at < now() + interval '61 seconds'";
         assert_eq!(count(soon).await, i64::from(done < 2500));
     }
     world.poll_all().await;
@@ -672,7 +679,7 @@ async fn a_document_of_countless_tiny_entries_is_refused() {
         (feed.health.as_str(), feed.last_error.as_deref()),
         ("degraded", Some("too_large"))
     );
-    assert_eq!(count("app.feed_items").await, 0);
+    assert_eq!(count(ENTRIES).await, 0);
 }
 
 #[tokio::test]
@@ -847,7 +854,7 @@ async fn items_leave_the_inbox_when_the_plan_no_longer_keeps_them() {
         (20, 10, 0)
     );
     assert_eq!((free.delivered().await, pro.delivered().await), (0, 30));
-    assert_eq!(count("app.items").await, 30, "the pool is for everybody");
+    assert_eq!(count(ITEMS).await, 30, "the pool is for everybody");
 
     // Whoever changes to a smaller plan has time to think again.
     pro.change("plan", "free").await;

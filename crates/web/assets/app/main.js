@@ -3,8 +3,10 @@
 import { acceptInvitation, forgotPassword, login, resetPassword, secondFactor, signup, verifyEmail } from "./account.js";
 import { ApiError, api, get } from "./api.js";
 import { button, h, number, replace, toast } from "./dom.js";
+import { notifications } from "./notify.js";
 import { health, sources } from "./sources.js";
-import { archive, digest, freeze, inbox, keyHelp, search } from "./triage.js";
+import { welcome } from "./start.js";
+import { archive, digest, freeze, inbox, keyHelp, oneItem, search } from "./triage.js";
 import { billing, policies, sessions, settings, team } from "./workspace.js";
 
 /** Pages for people who are not signed in. */
@@ -17,6 +19,7 @@ const PUBLIC = {
   "/reset-password": resetPassword,
   "/accept-invitation": acceptInvitation,
 };
+/** With the name in the menu, if it is there. */
 const PRIVATE = {
   "/app": ["Inbox", inbox],
   "/app/digest": ["Digest", digest],
@@ -25,13 +28,18 @@ const PRIVATE = {
   "/app/sources": ["Sources", sources],
   "/app/health": ["Health", health],
   "/app/policies": ["Policies", policies],
+  "/app/notifications": ["Notifications", notifications],
   "/app/settings": ["Settings", settings],
   "/app/billing": ["Billing", billing],
   "/app/team": ["Team", team],
   "/app/sessions": ["Sessions", sessions],
+  "/app/item": [null, oneItem],
+  "/app/welcome": [null, welcome],
 };
 /** What is left for somebody whose workspace has no seat for them. */
 const PERSONAL = ["/app/settings", "/app/billing", "/app/sessions"];
+/** Where items are. */
+const SAMPLED = ["/app", "/app/digest", "/app/search", "/app/archive", "/app/item"];
 const OVERVIEW_EVERY = 30_000;
 
 const root = document.getElementById("app");
@@ -75,6 +83,7 @@ async function show() {
     if (!me.totp_enrolment_required && me.seated) overview ??= await get("/api/overview");
     context.overview = overview;
     if (mine !== visit) return;
+    if (pathname === "/app" && overview?.onboarding && me.role !== "member") return go("/app/welcome");
     frame ??= buildFrame();
     frame.update(pathname);
     if (!me.seated && !PERSONAL.includes(pathname)) throw new ApiError("unseated");
@@ -134,14 +143,14 @@ document.addEventListener("click", (event) => {
 function buildFrame() {
   const main = h("main", { tabindex: -1 });
   const notices = h("div", { class: "notices", role: "status" });
-  const links = Object.entries(PRIVATE).map(([path, [name]]) => h("a", { href: path }, name));
+  const links = Object.entries(PRIVATE).filter(([, [name]]) => name).map(([path, [name]]) => h("a", { href: path }, name));
   const count = h("span", { class: "count" });
   links[0].append(count);
   const toggle = h("button", { type: "button", class: "menu", "aria-expanded": "false", "aria-controls": "nav" }, "Menu");
   const side = h("header", { class: "side" },
     h("a", { class: "brand", href: "/app" }, "Feed"), toggle,
     h("div", { id: "nav" },
-      h("nav", { "aria-label": "Main" }, links.slice(0, 4), h("hr"), links.slice(4, 7), h("hr"), links.slice(7)),
+      h("nav", { "aria-label": "Main" }, links.slice(0, 4), h("hr"), links.slice(4, 8), h("hr"), links.slice(8)),
       h("div", { class: "who" }, h("span", { title: me.email }, me.email),
         button("Keys", showKeys), button("Sign out", async () => { await api("POST", "/api/auth/logout", {}); leave(); }))));
   const open = (on) => { side.classList.toggle("open", on); toggle.setAttribute("aria-expanded", String(on)); };
@@ -160,6 +169,7 @@ function buildFrame() {
     notify() {
       if (!overview) return;
       const { unread, down, status } = overview;
+      const removeSamples = async () => { await api("DELETE", "/api/samples"); overview = null; await show(); };
       freeze(status === "read_only" || status === "paused");
       const total = unread.p1 + unread.p2 + unread.p3 + unread.waiting;
       replace(count, total >= 1000 ? "999+" : total || "");
@@ -178,6 +188,7 @@ function buildFrame() {
         !overdue && left > 0 && h("p", {}, `${left === 1 ? "One item was" : `${number(left)} items were`} left out today, because your plan's limit was reached. `, bill),
         down.length > 0 && h("p", {}, down.length === 1 ? `${down[0].name} has been down for a while. ` : `${down.length} sources have been down for a while. `,
           h("a", { href: "/app/health" }, "See why")),
+        overview.samples && SAMPLED.includes(location.pathname) && h("p", { class: "aside" }, "These are samples. They go away once your sources deliver. ", me.role !== "member" && button("Remove them", removeSamples)),
         overview.too_many_p1 && h("p", {}, `${overview.p1_last_day} items were P1 in the last day, which is too many to be urgent. `,
           h("a", { href: "/app/policies" }, "Narrow the policy")));
     },

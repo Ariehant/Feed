@@ -908,6 +908,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "feed-push"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "data-encoding",
+ "feed-common",
+ "feed-crypto",
+ "feed-db",
+ "feed-fetch",
+ "feed-ingest",
+ "feed-mail",
+ "feed-testing",
+ "getrandom 0.4.4",
+ "hmac",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "feed-rs"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -972,6 +1002,7 @@ dependencies = [
  "feed-db",
  "feed-ingest",
  "feed-mail",
+ "feed-push",
  "feed-search",
  "feed-testing",
  "hmac",
@@ -1007,6 +1038,7 @@ dependencies = [
  "feed-fetch",
  "feed-ingest",
  "feed-mail",
+ "feed-push",
  "feed-search",
  "secrecy",
  "sqlx",

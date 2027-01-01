@@ -106,6 +106,10 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.item_usage (tenant_id, day, feed_id, items, left_out)
          VALUES ($1, app.today(), $2, 1, 1)",
         "INSERT INTO app.billing (tenant_id, subscription_id) VALUES ($1, $2::uuid::text)",
+        "INSERT INTO app.push_channels (tenant_id, kind, address) VALUES ($1, 'ntfy', uuid_send($2))",
+        "INSERT INTO app.push_schedule (tenant_id, next_daily_at, next_weekly_at)
+         SELECT $1, 'infinity', 'infinity' WHERE $2::uuid IS NOT NULL",
+        "INSERT INTO app.alerts (tenant_id, item_id, sent_at) VALUES ($1, $2, now())",
         "INSERT INTO app.policies (tenant_id, keywords)
          SELECT $1, '{x}' WHERE $2::uuid IS NOT NULL",
     ] {
@@ -257,6 +261,7 @@ async fn tenant_a_sees_and_changes_nothing_of_tenant_b() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
+#[expect(clippy::too_many_lines, reason = "a list")]
 async fn the_pool_is_visible_only_through_own_rows() {
     let mut db = connect("postgres").await;
     let (a, _) = (seed(&mut db).await, seed(&mut db).await);
@@ -351,6 +356,16 @@ async fn the_pool_is_visible_only_through_own_rows() {
         "SELECT count(app.update_status($1))",
         "SELECT count(app.expire_items(1)) WHERE $1::uuid IS NOT NULL",
         "SELECT count(*) FROM app.claim_billing(1, $1, '1 minute')",
+        "SELECT count(address) FROM app.push_channels WHERE tenant_id = $1",
+        "WITH w AS (UPDATE app.push_channels SET address = '' WHERE tenant_id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "WITH w AS (INSERT INTO app.alerts (tenant_id, item_id) VALUES ($1, gen_random_uuid())
+                    RETURNING 1) SELECT count(*) FROM w",
+        "SELECT count(app.push_kinds($1))",
+        "SELECT count(app.queue_push($1, '{}'))",
+        "SELECT count(app.queue_pushes(1)) WHERE $1::uuid IS NOT NULL",
+        "SELECT count(app.raise_alerts(ARRAY[$1], ARRAY[$1]))",
+        "SELECT count(*) FROM pgmq.send('push', '{}') WHERE $1::uuid IS NOT NULL",
         "SELECT count(app.apply_billing($1, $1, 'team', 'x', false, NULL, NULL, false))",
     ] {
         let mut tx = TenantTx::begin(&web, a).await.unwrap();

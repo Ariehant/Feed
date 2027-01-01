@@ -22,7 +22,7 @@ printf 6c9d3f3e-6a0a-4a55-9b1a-2f6a5d6e1a01 |
 [[ -s secrets/kek ]] || printf 'dev:%s\n' "$(openssl rand -base64 32)" >secrets/kek
 # Empty until you put your own credentials in; compose needs the files to exist.
 for name in smtp_password oauth_github_secret oauth_google_secret model_api_key model_client_cert model_ca \
-    stripe_key stripe_read_key stripe_webhook_secret; do
+    ntfy_token stripe_key stripe_read_key stripe_webhook_secret; do
     [[ -e secrets/$name ]] || : >"secrets/$name"
 done
 rm -f secrets/pgbouncer_userlist

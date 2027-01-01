@@ -1,7 +1,7 @@
 // Policies, settings, billing, team and sessions.
 
 import { api, get } from "./api.js";
-import { ago, button, confirm, copy, field, form, h, number, replace, svg, toast } from "./dom.js";
+import { ago, button, confirm, copy, field, form, h, number, qr, replace, secret, toast } from "./dom.js";
 import { price } from "./prices.js";
 
 export async function policies({ me, reload }) {
@@ -71,9 +71,8 @@ function secondFactor(me, reloadMe) {
     button("Set up", async () => {
       const setup = await api("POST", "/api/auth/totp/setup", {});
       show(h("p", {}, "Scan this with an authenticator app, then enter the code it shows."),
-        h("div", { class: "qr" }, svg("svg", { viewBox: `0 0 ${setup.qr_size} ${setup.qr_size}`, role: "img", "aria-label": "QR code with the key below" },
-          svg("path", { d: setup.qr_path }))),
-        h("div", { class: "secret" }, h("span", {}, "Key"), h("code", {}, setup.secret), button("Copy", () => copy(setup.secret, "Key"))),
+        qr(setup, "QR code with the key below"),
+        secret("Key", setup.secret),
         form(async (values) => {
           const { recovery_codes: codes } = await api("POST", "/api/auth/totp/enable", { code: values.code.trim() });
           show(h("p", { class: "note" }, "On. Keep these recovery codes somewhere safe: each replaces your app once. They are not shown again."),

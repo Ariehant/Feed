@@ -52,8 +52,13 @@ fn shared_model(address: SocketAddr) -> Option<Model> {
 impl World {
     async fn new() -> Self {
         let turn = TURN.lock().await;
-        for table in ["feeds", "items", "classification_jobs", "model_usage"] {
-            execute(&format!("DELETE FROM app.{table}")).await;
+        for rows in [
+            "feeds WHERE url <> 'sample:'",
+            "items WHERE title NOT LIKE 'Sample:%'",
+            "classification_jobs",
+            "model_usage",
+        ] {
+            execute(&format!("DELETE FROM app.{rows}")).await;
         }
         Self {
             web: pool("feed_web").await,
@@ -348,7 +353,7 @@ async fn the_daily_quota_is_never_exceeded() {
             .await
             .unwrap();
         assert_eq!((taken, poor.calls().await), (2, 50));
-        execute("DELETE FROM app.items").await;
+        execute("DELETE FROM app.items WHERE title NOT LIKE 'Sample:%'").await;
     }
     poor.has_used(48).await;
     world.publish(feed, &["a", "b", "c", "d"]).await;

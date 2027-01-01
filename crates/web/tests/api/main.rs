@@ -5,8 +5,10 @@
 
 mod billing;
 mod feeds;
+mod push;
 mod settings;
 mod site;
+mod start;
 mod team;
 mod triage;
 
@@ -33,6 +35,7 @@ use feed_auth::{
 use feed_billing::Shop;
 use feed_common::config::Env;
 use feed_mail::Email;
+use feed_push::NtfyServer;
 use feed_search::Search;
 use feed_testing::{connect, key_ring, pool, search_env};
 use feed_web::AppState;
@@ -132,6 +135,7 @@ impl Server {
             pool: pool("feed_web").await,
             ring: key_ring(),
             search: Search::from_env(search).unwrap(),
+            ntfy: NtfyServer::from_env(&Env::from_fn(|_| None)).unwrap(),
             shop: Shop::from_env(&stripe.env(), &public_url).unwrap(),
         };
         Self {

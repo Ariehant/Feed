@@ -41,6 +41,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
+/// The feed that made-up items are from, see `app.add_samples`.
+const SAMPLES: Uuid = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000);
+
 #[derive(Deserialize)]
 struct Words {
     #[serde(default)]
@@ -64,6 +67,10 @@ struct Overview {
     sources_suspended: usize,
     /// Items that did not arrive today, because the plan's limit was reached.
     items_left_out_today: i64,
+    /// The introduction was neither finished nor skipped.
+    onboarding: bool,
+    /// There are made-up items among the real ones.
+    samples: bool,
 }
 
 #[derive(Serialize)]
@@ -126,10 +133,13 @@ async fn overview(
     let mut tx = begin(&state, session.tenant_id).await?;
     let policy = settings::policy(&mut tx).await?;
     let feeds = subscriptions::list(&mut tx).await?;
-    let (status, items_left_out_today) = sqlx::query_as(
-        "SELECT status, (SELECT coalesce(sum(left_out), 0) FROM app.item_usage WHERE day = app.today())
+    let (status, items_left_out_today, onboarding, samples) = sqlx::query_as(
+        "SELECT status, (SELECT coalesce(sum(left_out), 0) FROM app.item_usage WHERE day = app.today()),
+                onboarded_at IS NULL,
+                EXISTS (SELECT FROM app.tenant_items WHERE tenant_id = id AND feed_id = $1)
          FROM app.tenants",
     )
+    .bind(SAMPLES)
     .fetch_one(&mut *tx)
     .await?;
     Ok(Json(Overview {
@@ -148,5 +158,7 @@ async fn overview(
         too_many_p1: policy.too_many_p1,
         status,
         items_left_out_today,
+        onboarding,
+        samples,
     }))
 }

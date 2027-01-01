@@ -19,6 +19,7 @@ feed-fetch = { path = "crates/fetch" }
 feed-ffi = { path = "crates/ffi" }
 feed-ingest = { path = "crates/ingest" }
 feed-mail = { path = "crates/mail" }
+feed-push = { path = "crates/push" }
 feed-search = { path = "crates/search" }
 feed-testing = { path = "crates/testing" }
 

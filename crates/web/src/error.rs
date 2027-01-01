@@ -6,7 +6,10 @@ use axum::{
 use feed_auth::AuthError;
 use feed_billing::BillingError;
 use feed_classify::settings::SettingsError;
-use feed_ingest::{IngestError, inbox::InboxError, subscriptions::SubscriptionError};
+use feed_ingest::{
+    IngestError, inbox::InboxError, opml::OpmlError, subscriptions::SubscriptionError,
+};
+use feed_push::settings::PushError;
 use feed_search::SearchError;
 
 /// Serialised as `{"error": "<code>"}`. Codes are part of the API.
@@ -31,6 +34,20 @@ pub enum ApiError {
     Inbox(InboxError),
     Search(SearchError),
     Billing(BillingError),
+    Push(PushError),
+    Opml(OpmlError),
+}
+
+impl From<PushError> for ApiError {
+    fn from(error: PushError) -> Self {
+        Self::Push(error)
+    }
+}
+
+impl From<OpmlError> for ApiError {
+    fn from(error: OpmlError) -> Self {
+        Self::Opml(error)
+    }
 }
 
 impl From<BillingError> for ApiError {
@@ -144,6 +161,19 @@ impl IntoResponse for ApiError {
                 SettingsError::Key(cause) => internal(cause),
                 SettingsError::Database(cause) => internal(cause),
             },
+            Self::Push(error) => match error {
+                PushError::Address => (StatusCode::UNPROCESSABLE_ENTITY, "https_only"),
+                PushError::Schedule => (StatusCode::UNPROCESSABLE_ENTITY, "schedule"),
+                PushError::Plan => (StatusCode::FORBIDDEN, "plan"),
+                PushError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                PushError::TooSoon => (StatusCode::TOO_MANY_REQUESTS, "too_soon"),
+                PushError::Random(cause) => internal(cause),
+                PushError::Encoding(cause) => internal(cause),
+                PushError::Key(cause) => internal(cause),
+                PushError::Database(cause) => internal(cause),
+            },
+            Self::Opml(OpmlError::Format) => (StatusCode::UNPROCESSABLE_ENTITY, "opml"),
+            Self::Opml(OpmlError::TooLarge) => (StatusCode::PAYLOAD_TOO_LARGE, "opml_too_large"),
             Self::Search(SearchError::Server(cause)) => {
                 tracing::error!(%cause, "search is unavailable");
                 (StatusCode::SERVICE_UNAVAILABLE, "search_unavailable")

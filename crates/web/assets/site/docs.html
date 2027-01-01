@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Documentation: Feed</title>
-<meta name="description" content="How to add sources, how items are sorted, the keys, and how to send items by webhook.">
+<meta name="description" content="How to add sources, how items are sorted, the keys, how notifications work, and how to send items by webhook.">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/site.css">
 </head>
@@ -26,7 +26,8 @@
 <li>CISA&#8217;s catalog of exploited flaws: <code>https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json</code></li>
 <li>GitHub&#8217;s advisories: <code>https://api.github.com/advisories</code></li>
 </ul>
-<p>It must be public. Sources are fetched every 30 minutes, or as often as you choose, from every 15 minutes to once a day. A source that fails is tried again ever less often. Under Health you see why.</p>
+<p>To start quickly, add a starter pack, which is a list of sources about one subject, or import the OPML file that another feed reader exports.</p>
+<p>An address must be public. Sources are fetched every 30 minutes, or as often as you choose, from every 15 minutes to once a day. A source that fails is tried again ever less often. Under Health you see why.</p>
 <h2 id="priorities">How items get their priority</h2>
 <p>A language model says what kind of item it is, which gives points. Each of your keywords in the text adds 15, up to 45. Each day of age takes one away, up to 20.</p>
 <div class="scroll">
@@ -44,6 +45,27 @@
 </table>
 </div>
 <p>75 points and more is P1, 50 is P2, 25 is P3, less is P4. An item can try to talk the model into another priority, since strangers write its text. Move it if it did.</p>
+<h2 id="push">Notifications</h2>
+<p>P1 items are sent at once. If there are several within a minute, they come together, and after 15 in a day, within a quarter of an hour. P2 items come in a daily digest, P3 items in a weekly one on Mondays, at the hour you choose. Digests have only what is still unread. What a new source brings with its first fetch is not sent as urgent.</p>
+<p>On a phone, they arrive through <a href="https://ntfy.sh">ntfy</a>, a free app. Under Notifications you get a topic to subscribe to in it. Whoever knows the topic can read along, and titles and summaries pass through the ntfy server. If it got out, create a new one.</p>
+<h3>To a webhook</h3>
+<p>Enter a public https address. Each notification is a <code>POST</code> with JSON like this:</p>
+<pre>{
+  "id": "1234",
+  "type": "alert",
+  "sent_at": "2027-01-04T08:00:00Z",
+  "title": "P1: Flaw in X",
+  "total": 1,
+  "items": [
+    {
+      "id": "0195…", "title": "Flaw in X", "url": "https://…", "source": "oss-security",
+      "priority": 1, "score": 80, "tier": "exploited", "summary": "…",
+      "published_at": "2027-01-04T07:58:00Z", "page": "https://…"
+    }
+  ],
+  "page": "https://…"
+}</pre>
+<p><code>type</code> is <code>alert</code>, <code>daily</code>, <code>weekly</code> or <code>test</code>. <code>total</code> can be higher than the number of <code>items</code>. The header <code>x-hub-signature-256</code> has <code>sha256=</code> and the hex HMAC-SHA256 of the body under the key you were shown. Check it, and refuse what has an old <code>sent_at</code>. Answer with a 2xx status within 15 seconds. Otherwise the same notification, with the same <code>id</code>, is tried again for a day.</p>
 <h2 id="keys">Keys</h2>
 <div class="scroll">
 <table>

@@ -13,6 +13,7 @@ use feed_common::{
 };
 use feed_crypto::KeyRing;
 use feed_db::DbConfig;
+use feed_push::NtfyServer;
 use feed_search::Search;
 use feed_web::AppState;
 use tokio::net::TcpListener;
@@ -57,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
         pool: pool.clone(),
         ring,
         search: Search::from_env(&env)?,
+        ntfy: NtfyServer::from_env(&env)?,
         shop: billing,
     };
 

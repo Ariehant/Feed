@@ -18,6 +18,7 @@ feed-common.workspace = true
 feed-crypto.workspace = true
 feed-db.workspace = true
 feed-ingest.workspace = true
+feed-push.workspace = true
 feed-search.workspace = true
 qrcode.workspace = true
 reqwest.workspace = true

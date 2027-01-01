@@ -99,6 +99,16 @@ describe("triage", () => {
     await until(async () => (await saved(TITLES[0])).status === "read", "the item to be read");
   });
 
+  test("the link of a notification opens its item", async () => {
+    const { id } = await saved(TITLES[2]);
+    await page.goto(`/app/item?id=${id}`);
+    await page.locator(".pane .body", { hasText: "forty crashes" }).waitFor();
+    assert.deepEqual(await titles(), [TITLES[2]]);
+    await until(async () => (await saved(TITLES[2])).status === "read", "the item to be read");
+    await page.goto("/app/item?id=00000000-0000-0000-0000-000000000000");
+    await page.getByText("It no longer exists").waitFor();
+  });
+
   test("a change shows before the server answers", async () => {
     let answer;
     const held = new Promise((resolve) => { answer = resolve; });

@@ -1,9 +1,10 @@
-//! What a tenant received, and what they did with it. Runs in the web process.
+//! What a tenant received, and what they did with it. Runs in the web process,
+//! and in the worker to tell them about it.
 
 use feed_db::TenantTx;
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, FromRow};
-use time::OffsetDateTime;
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 const PAGE: i64 = 50;
@@ -297,30 +298,58 @@ pub async fn unread(tx: &mut TenantTx) -> Result<Unread, InboxError> {
 /// If the database is unavailable.
 pub async fn digest(tx: &mut TenantTx) -> Result<Digest, InboxError> {
     Ok(Digest {
-        daily: section(tx, 2, 1).await?,
-        weekly: section(tx, 3, 7).await?,
+        daily: section(tx, 2, days_ago(1), None, false).await?,
+        weekly: section(tx, 3, days_ago(7), None, false).await?,
     })
 }
 
-async fn section(tx: &mut TenantTx, priority: i16, days: i32) -> Result<Section, InboxError> {
+fn days_ago(days: i64) -> OffsetDateTime {
+    OffsetDateTime::now_utc() - Duration::days(days)
+}
+
+/// What arrived between two digests and is still unread.
+///
+/// # Errors
+/// If the database is unavailable.
+pub async fn unread_between(
+    tx: &mut TenantTx,
+    priority: i16,
+    from: OffsetDateTime,
+    until: OffsetDateTime,
+) -> Result<Section, InboxError> {
+    section(tx, priority, from, Some(until), true).await
+}
+
+async fn section(
+    tx: &mut TenantTx,
+    priority: i16,
+    from: OffsetDateTime,
+    until: Option<OffsetDateTime>,
+    unread: bool,
+) -> Result<Section, InboxError> {
     let wanted = format!(
         "NOT t.filed AND {NOT_A_COPY} AND t.shown_priority = $1
-         AND t.delivered_at > now() - make_interval(days => $2)"
+         AND t.delivered_at > $2 AND t.delivered_at <= coalesce($3, 'infinity')
+         AND (NOT $4 OR t.status = 'unread')"
     );
     let total = format!(
-        "SELECT count(*) FROM (SELECT FROM app.tenant_items t WHERE {wanted} LIMIT $3) few"
+        "SELECT count(*) FROM (SELECT FROM app.tenant_items t WHERE {wanted} LIMIT $5) few"
     );
     let total = sqlx::query_scalar(AssertSqlSafe(total))
         .bind(priority)
-        .bind(days)
+        .bind(from)
+        .bind(until)
+        .bind(unread)
         .bind(MOST_COUNTED)
         .fetch_one(&mut **tx)
         .await?;
     let best =
-        format!("{ITEMS} WHERE {wanted} ORDER BY t.score DESC, t.delivered_at DESC, i.id LIMIT $3");
+        format!("{ITEMS} WHERE {wanted} ORDER BY t.score DESC, t.delivered_at DESC, i.id LIMIT $5");
     let items = sqlx::query_as(AssertSqlSafe(best))
         .bind(priority)
-        .bind(days)
+        .bind(from)
+        .bind(until)
+        .bind(unread)
         .bind(PAGE)
         .fetch_all(&mut **tx)
         .await?;

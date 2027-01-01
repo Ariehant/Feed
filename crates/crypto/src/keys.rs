@@ -166,6 +166,10 @@ pub enum Purpose {
     WebhookBody,
     /// The key for a tenant's own model.
     ModelKey,
+    /// The name of the ntfy topic that a tenant reads.
+    PushTopic,
+    /// Where a tenant wants notifications, and the key they are signed with.
+    PushWebhook,
 }
 
 impl fmt::Display for Purpose {
@@ -176,6 +180,8 @@ impl fmt::Display for Purpose {
             Self::WebhookSecret(feed) => write!(f, "webhook-secret:{feed}"),
             Self::WebhookBody => f.write_str("webhook-body"),
             Self::ModelKey => f.write_str("model-key"),
+            Self::PushTopic => f.write_str("push-topic"),
+            Self::PushWebhook => f.write_str("push-webhook"),
         }
     }
 }

@@ -8,8 +8,10 @@ mod error;
 mod extract;
 mod feeds;
 mod items;
+mod push;
 mod settings;
 mod site;
+mod start;
 mod team;
 
 use std::{sync::Arc, time::Duration};
@@ -24,6 +26,7 @@ use axum::{
 use feed_auth::{Auth, oauth::Provider};
 use feed_billing::Shop;
 use feed_crypto::KeyRing;
+use feed_push::NtfyServer;
 use feed_search::Search;
 use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
@@ -60,6 +63,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub ring: Arc<KeyRing>,
     pub search: Search,
+    pub ntfy: NtfyServer,
     /// Missing if no payment provider is set up.
     pub shop: Option<Shop>,
 }
@@ -72,6 +76,8 @@ pub fn api(state: Arc<AppState>) -> Router {
         .merge(items::router(state.clone()))
         .merge(billing::router(state.clone()))
         .merge(team::router(state.clone()))
+        .merge(push::router(state.clone()))
+        .merge(start::router(state.clone()))
         .merge(settings::router(state))
 }
 

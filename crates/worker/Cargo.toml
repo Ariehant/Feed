@@ -16,6 +16,7 @@ feed-db.workspace = true
 feed-fetch.workspace = true
 feed-ingest.workspace = true
 feed-mail.workspace = true
+feed-push.workspace = true
 feed-search.workspace = true
 secrecy.workspace = true
 sqlx.workspace = true

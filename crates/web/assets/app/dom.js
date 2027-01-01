@@ -112,6 +112,14 @@ export function confirm(question, verb) {
   });
 }
 
+/** Something to store elsewhere, with a button to copy it. */
+export const secret = (label, value) => h("div", { class: "secret" }, h("span", {}, label), h("code", {}, value),
+  button("Copy", () => copy(value, label)));
+
+/** Draws what the server made of a text: `{ qr_size, qr_path }`. */
+export const qr = ({ qr_size: size, qr_path: d }, label) => h("div", { class: "qr" },
+  svg("svg", { viewBox: `0 0 ${size} ${size}`, role: "img", "aria-label": label }, svg("path", { d })));
+
 export async function copy(text, what) {
   try {
     await navigator.clipboard.writeText(text);

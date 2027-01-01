@@ -32,6 +32,17 @@ services:
     volumes: ["./scripts/smoke:/srv:ro"]
     tmpfs: ["/state:uid=65532,gid=65532"]
     networks: [frontend, storage]
+  # Everybody may read a topic, and only the worker's token may write.
+  ntfy:
+    image: binwiederhier/ntfy:v2.41.0@sha256:08ef0c00ff7d0d6b2bbd706944fdd3e0da30f317905426ffbc76c3d73d33cb90
+    command: ["serve", "--config", "/run/secrets/ntfy_config"]
+    secrets: [ntfy_config]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/state:uid=65532,gid=65532"]
+    networks: [storage]
   web:
     environment:
       FEED_STRIPE_URL: http://stripe:8000
@@ -39,6 +50,9 @@ services:
     environment:
       FEED_STRIPE_URL: http://stripe:8000
     networks: [fake-internet]
+
+secrets:
+  ntfy_config: { file: "${FEED_SECRETS_DIR}/ntfy_config" }
 
 networks:
   fake-internet:

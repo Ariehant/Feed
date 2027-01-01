@@ -84,6 +84,7 @@ class List {
   }
 
   async start() {
+    if (this.stopped) return;
     this.showPane();
     replace(this.foot, h("p", { class: "quiet" }, "Loading…"));
     this.take(await this.load());
@@ -504,6 +505,17 @@ export async function inbox({ params, overview, refreshOverview }) {
     h("a", { class: "toggle", href: `/app${query({ p: priority, unread: !unread && "1" })}`, "aria-current": unread && "true" }, "Unread only"));
   draw(overview);
   return { title: "Inbox", node: [bar, list.node], list, overview: draw, wide: true };
+}
+
+/** What a notification leads to. */
+export async function oneItem({ params, refreshOverview }) {
+  const id = params.get("id") ?? "";
+  const found = await get(`/api/items/${encodeURIComponent(id)}`);
+  const list = new List({ load: async () => [found], belongs: () => true, changed: refreshOverview });
+  list.details.set(id, found);
+  const start = list.start.bind(list);
+  list.start = async () => { await start(); list.open(list.items[0]); };
+  return { title: found.title || "Item", node: list.node, list, wide: true };
 }
 
 export async function archive() {

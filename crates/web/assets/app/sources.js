@@ -1,7 +1,8 @@
 // Sources and their health.
 
 import { api, get } from "./api.js";
-import { ago, button, confirm, copy, field, form, h, number, toast } from "./dom.js";
+import { ago, button, confirm, field, form, h, number, secret, toast } from "./dom.js";
+import { importList, packs } from "./start.js";
 
 const NAMES = { healthy: "Working", pending: "Not fetched yet", degraded: "Last try failed", down: "Down", paused: "Paused", suspended: "Waiting for room in your plan" };
 const ERRORS = {
@@ -21,18 +22,18 @@ const status = (feed) => !feed.enabled ? "paused" : feed.suspended ? "suspended"
 const badge = (feed) => h("span", { class: `badge ${status(feed)}` }, NAMES[status(feed)] ?? status(feed));
 
 export async function sources({ me, reload }) {
-  const feeds = await get("/api/feeds");
   const manages = me.role !== "member";
+  const [feeds, offered] = await Promise.all([get("/api/feeds"), manages && get("/api/packs")]);
   return {
     title: "Sources",
     node: [
       feeds.some((feed) => feed.enabled && feed.suspended) && h("p", { class: "note" },
         "Your oldest sources run, as many as your plan includes. To let another one run, pause or remove one of those. ", h("a", { href: "/app/billing" }, "See your plan")),
-      manages && h("div", { class: "columns" }, addFeed(reload), addWebhook()),
+      manages && h("div", { class: "columns" }, addFeed(reload), packs(offered, reload), importList(reload), addWebhook()),
       feeds.length > 0
         ? h("ul", { class: "cards" }, feeds.map((feed) => source(feed, manages, reload)))
         : h("div", { class: "empty" }, h("h2", {}, "No sources yet"),
-          h("p", {}, "Add the address of a feed above. For example: ", h("code", {}, "https://seclists.org/rss/oss-sec.rss"))),
+          h("p", {}, "Add a starter pack or the address of a feed above.")),
     ],
   };
 }
@@ -56,11 +57,9 @@ function addWebhook() {
     form(async (values) => {
       const hook = await api("POST", "/api/webhooks", values);
       const url = new URL(hook.path, location.origin).href;
-      const line = (label, value) => h("div", { class: "secret" }, h("span", {}, label), h("code", {}, value),
-        button("Copy", () => copy(value, label)));
       card.replaceChildren(h("h2", { tabindex: -1 }, "Webhook ready"),
         h("p", { class: "note" }, "Store the key now. It is not shown again."),
-        line("Address", url), line("Key", hook.secret),
+        secret("Address", url), secret("Key", hook.secret),
         h("p", { class: "hint" }, "How to sign is in the ", h("a", { href: "/docs#webhooks" }, "documentation"), "."),
         h("a", { class: "button", href: "/app/sources" }, "Done"));
       card.querySelector("h2").focus();

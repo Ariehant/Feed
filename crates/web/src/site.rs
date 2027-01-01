@@ -44,6 +44,8 @@ static ASSETS: &[Asset] = assets![
     "/assets/dom.js", JS, "app/dom.js";
     "/assets/account.js", JS, "app/account.js";
     "/assets/triage.js", JS, "app/triage.js";
+    "/assets/start.js", JS, "app/start.js";
+    "/assets/notify.js", JS, "app/notify.js";
     "/assets/sources.js", JS, "app/sources.js";
     "/assets/workspace.js", JS, "app/workspace.js";
 ];

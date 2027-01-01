@@ -31,7 +31,7 @@ describe("accounts and settings", () => {
   before(async () => { browser = await launch(); });
   after(() => browser.close());
 
-  test("sign up, confirm, sign in, add a source, sign out", async () => {
+  test("sign up, confirm, sign in, follow the introduction, sign out", async () => {
     const page = await open();
     const email = `new-${randomBytes(4).toString("hex")}@example.com`;
     await page.goto("/");
@@ -50,17 +50,48 @@ describe("accounts and settings", () => {
     await signIn(page, { email, password: "not the password" });
     await page.getByRole("alert").getByText("Wrong email or password").waitFor();
     await signIn(page, { email, password });
-    await page.getByRole("heading", { name: "Nothing to look at" }).waitFor();
 
-    await page.getByRole("link", { name: "Add a source" }).click();
-    await page.getByLabel("Address").fill("http://feeds.example.com/feed.xml");
-    await page.getByRole("button", { name: "Add feed" }).click();
-    await page.getByRole("heading", { name: "http://feeds.example.com/feed.xml" }).or(page.getByRole("heading", { name: "Smoke" })).waitFor();
-    await page.getByRole("link", { name: "Inbox" }).click();
+    // Packs need the internet, so this one brings a list.
+    await page.getByRole("heading", { name: "What do you follow?" }).waitFor();
+    assert.equal(await page.getByRole("checkbox").count(), 5);
+    await page.getByText("I have a list").click();
+    const list = (text) => page.getByLabel("OPML file").setInputFiles({ name: "feeds.opml", mimeType: "text/x-opml", buffer: Buffer.from(text) });
+    await list("no list");
+    await page.getByRole("button", { name: "Import" }).click();
+    await page.getByText("This is not an OPML file").waitFor();
+    await list(`<opml version="2.0"><body>
+      <outline text="Smoke" xmlUrl="http://feeds.example.com/feed.xml"/><outline text="Mine" xmlUrl="file:///etc/passwd"/>
+    </body></opml>`);
+    await page.getByRole("button", { name: "Import" }).click();
+    await page.getByText("1 source added. 1 address cannot be used.").waitFor();
+
+    await page.getByRole("heading", { name: "Hear of what is urgent" }).waitFor();
+    await page.getByRole("button", { name: "Set up" }).click();
+    await page.getByRole("img", { name: "QR code" }).waitFor();
+    const topic = await page.locator(".secret code").textContent();
+    await page.getByRole("button", { name: "Send a test" }).click();
+    await page.getByText("Sent. It should be there now.").waitFor({ timeout: 25_000 });
+    await page.getByRole("button", { name: "Continue" }).click();
+    await page.getByText("P1 items are pushed at once").waitFor();
+    await page.getByRole("button", { name: "Open the inbox" }).click();
+    await page.locator(".item", { hasText: /Sample:|Smoke advisory/ }).first().waitFor();
+    await page.goto("/app");
     await page.locator(".item", { hasText: "Smoke advisory" }).waitFor({ timeout: 20_000 });
+    if (await page.getByText("These are samples").isVisible()) await page.getByRole("button", { name: "Remove them" }).click();
+    await page.locator(".item", { hasText: "Sample:" }).waitFor({ state: "detached" });
+
+    await page.getByRole("link", { name: "Notifications" }).click();
+    await page.getByText("On. Last message").waitFor();
+    assert.equal((await page.content()).includes(topic), false, "a topic is shown only once");
+    await page.getByText("Included in Pro and Team").waitFor();
+
+    await page.getByRole("link", { name: "Sources" }).click();
+    await page.getByLabel("Address").fill("http://inside.example.com/feed.xml");
+    await page.getByRole("button", { name: "Add feed" }).click();
+    await page.getByRole("heading", { name: "http://inside.example.com/feed.xml" }).waitFor();
 
     await page.getByRole("link", { name: "Billing" }).click();
-    await page.getByText("1 of 3").waitFor();
+    await page.getByText("2 of 3").waitFor();
     // Back from paying, but nobody confirmed it.
     await page.getByRole("button", { name: "Order Team for" }).click();
     await page.getByText("Thank you. Your plan changes as soon as").waitFor();
@@ -161,6 +192,39 @@ describe("accounts and settings", () => {
     await page.getByRole("link", { name: "Sessions" }).click();
     await page.getByText("This one").waitFor();
     await page.getByRole("heading", { name: "Chrome on Linux" }).first().waitFor();
+  });
+
+  test("notifications by webhook and email", async () => {
+    const page = await open({ timezoneId: "Asia/Kolkata" });
+    await signIn(page, OWNER);
+    await page.waitForURL("/app");
+    await page.getByRole("link", { name: "Notifications" }).click();
+    const hook = page.locator(".card", { hasText: "To a webhook" });
+    await hook.getByLabel("address").fill("http://hooks.example.com/feed");
+    await hook.getByRole("button", { name: "Use this address" }).click();
+    await hook.getByText("Use a public https address").waitFor();
+    await hook.getByLabel("address").fill("https://hooks.example.com/feed");
+    await hook.getByRole("button", { name: "Use this address" }).click();
+    const ready = page.locator(".card", { hasText: "Webhook ready" });
+    assert.match(await ready.locator(".secret code").textContent(), /^\S{32,}$/);
+    await ready.getByRole("button", { name: "Send a test" }).click();
+    await ready.getByText("Not sent. The server could not be reached").waitFor({ timeout: 25_000 });
+    await ready.getByRole("link", { name: "Done" }).click();
+    await hook.getByRole("button", { name: "Turn off" }).click();
+    await hook.getByRole("button", { name: "Use this address" }).waitFor();
+
+    const mail = page.locator(".card", { hasText: "By email" });
+    await mail.getByRole("button", { name: "Turn on" }).click();
+    await mail.getByText(`On, to ${OWNER.email}`).waitFor();
+    await mail.getByRole("button", { name: "Turn off" }).click();
+    await mail.getByText("Off for").waitFor();
+
+    const digests = page.locator(".card", { hasText: "Digests" });
+    await digests.getByLabel("Hour").selectOption("18:00");
+    await digests.getByLabel("Time zone").selectOption("Asia/Calcutta"); // what Chrome calls it
+    await digests.getByRole("button", { name: "Save" }).click();
+    await until(async () => (await call(page, "GET", "/api/push")).schedule.hour === 18, "the schedule to be saved");
+    assert.equal((await call(page, "GET", "/api/push")).schedule.time_zone, "Asia/Kolkata");
   });
 
   test("prices, and managing a subscription", async () => {

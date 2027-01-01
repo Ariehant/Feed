@@ -2,22 +2,23 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M5** (accounts, tenancy, encryption, fetch pool, classification, UI,
-billing). People can sign up, subscribe to feeds and work through what arrives,
-sorted into four priorities, alone or as a team, and order a bigger plan.
-Onboarding and push come later.
+Status: **M6** (accounts, tenancy, encryption, fetch pool, classification, UI,
+billing, onboarding, push). People can sign up, pick starter packs or import their
+feeds, work through what arrives, sorted into four priorities, alone or as a team,
+be notified of what is urgent, and order a bigger plan.
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
 | `crates/web` | HTTP application, and the pages in `assets/` that it serves |
-| `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends queued mail, deletes what expired |
+| `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends notifications and queued mail, deletes what expired |
 | `crates/admin` | Operator commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
 | `crates/classify` | Model client, prompt, scoring, policies |
+| `crates/push` | Notifications through ntfy, webhooks and email |
 | `crates/billing` | Orders and subscriptions through Stripe |
 | `crates/search` | Full-text search with Meilisearch |
 | `crates/mail` | Encrypted mail queue and SMTP |
@@ -56,8 +57,8 @@ classified until you [connect a model](#connecting-a-model).
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool, classification and billing, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, an order, the UI in a browser, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool, classification, billing and push, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI in a browser, key rotation, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
@@ -134,7 +135,16 @@ Same rules as the auth API: session cookie, CSRF token, JSON.
 | `DELETE /api/feeds/{id}` | |
 | `POST /api/webhooks` | `name`; returns a path and a key, shown only once |
 
+| `GET /api/packs` | the starter packs, and how many more sources fit |
+| `POST /api/packs` | `packs`, a list of ids; returns how many were `added`, `known` and `left_out` |
+| `POST /api/opml` | the file itself, up to 1 MiB and 5000 feeds; returns the same, and how many were `refused` |
+
 Members may only read these.
+
+The packs are plain lists in `crates/ingest/src/packs.rs`. If not all feeds fit into
+the plan, the first of each chosen pack come first. Tests use no network, so check
+from time to time that all feeds still work:
+`cargo run -p feed-ingest --example check-packs`.
 
 A `url` can be an RSS, Atom or JSON feed, `rsshub://<route>` if an instance is
 configured, CISA's KEV catalog
@@ -171,6 +181,17 @@ another. The index can be lost or deleted: the worker notices and fills it again
 The web process holds `search_key`, which can only search. It is derived from
 `search_master_key`, which `dev-secrets.sh` does for you. In production, make both
 in the same way.
+
+### First steps
+
+| Endpoint | Body |
+| --- | --- |
+| `POST /api/onboarding` | ends the introduction, finished or skipped. Adds four samples if the tenant has no items |
+| `DELETE /api/samples` | |
+
+`GET /api/overview` says whether the introduction is still due and whether there are
+samples. They are made-up items of a feed with the address `sample:`, which is never
+fetched. They go away within 15 minutes of the first real item, or after 7 days.
 
 ### Teams
 
@@ -281,6 +302,48 @@ policy applies to items scored from then on.
 - Jobs are rows in `app.classification_jobs`, handed out by functions in
   `0004_classification.sql`. A row of `tenant_items` may only be `waiting` while
   its job exists.
+
+## Push
+
+| Endpoint | Body |
+| --- | --- |
+| `GET /api/push` | what the plan allows, what is set up, and how the last message went |
+| `POST /api/push/ntfy` | makes a new topic; it is shown only once |
+| `PUT /api/push/webhook` | `url`, public and https; returns the key that signs, shown only once |
+| `PUT /api/push/email` | `on`, for the one who asks; members may, too |
+| `PUT /api/push/schedule` | `time_zone` (IANA name), `hour` (0 to 23), for digests |
+| `POST /api/push/{channel}/test` | `channel` is `ntfy`, `webhook` or `email` |
+| `DELETE /api/push/ntfy`, `DELETE /api/push/webhook` | |
+
+| Priority | Sent |
+| --- | --- |
+| P1 | at once; what follows within a minute comes together, and within 15 minutes once there were more than 15 in a day |
+| P2 | daily, at the chosen hour |
+| P3 | on Mondays, at the same hour |
+| P4 | never |
+
+Only what is unread is sent, and no empty digests. The first fetch of a new source
+raises no alerts, nor do items older than 7 days or copies of what was there before.
+
+- Topics, addresses and keys are encrypted with the tenant's data key. The queue
+  holds only ids: the worker reads the items when it sends, so what has been read or
+  archived in the meantime is left out.
+- A message that fails is tried again after 1, 2, 4 … 60 minutes, for a day. Each
+  channel has its own, so one that is down does not hold up the others.
+- Webhook addresses are as untrusted as feeds: only public addresses, no redirects.
+  What is sent, and how to check its signature, is described on `/docs#push`.
+
+### The ntfy server
+
+`FEED_NTFY_URL` is `https://ntfy.sh` by default. It allows 250 messages a day per IP
+address, which all tenants share, so that is enough to try it out. Beyond that, run
+[your own](https://docs.ntfy.sh/config/) or use a paid account there, and put an
+access token in `secrets/ntfy_token`.
+
+On your own server, let everybody read and only the token write:
+`auth-default-access: read-only`. Topics are random, 120 bits, but whoever knows one
+can read along, and so can whoever runs the server. Set
+`upstream-base-url: https://ntfy.sh`, or iPhones get messages late.
 
 ## Plans
 
