@@ -48,6 +48,7 @@ static ASSETS: &[Asset] = assets![
     "/assets/notify.js", JS, "app/notify.js";
     "/assets/sources.js", JS, "app/sources.js";
     "/assets/workspace.js", JS, "app/workspace.js";
+    "/assets/audit.js", JS, "app/audit.js";
 ];
 
 static APP: Asset = Asset {
@@ -119,7 +120,8 @@ fn serve(asset: &Asset, request: &HeaderMap) -> Response {
     response
 }
 
-async fn missing(request: Request) -> Response {
+/// The answer to whatever is not there.
+pub async fn missing(request: Request) -> Response {
     let page = request.method() == Method::GET && !request.uri().path().starts_with("/api/");
     if page {
         let kind = [(header::CONTENT_TYPE, NOT_FOUND.kind)];

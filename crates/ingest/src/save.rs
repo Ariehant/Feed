@@ -99,7 +99,7 @@ impl Ingest {
             warc_key: None,
             more,
         };
-        self.upload(&mut batch, response).await?;
+        self.upload(feed, &mut batch, response).await?;
         Ok(batch)
     }
 
@@ -107,12 +107,19 @@ impl Ingest {
     /// a missing object.
     async fn upload(
         &self,
+        feed: Uuid,
         batch: &mut Batch,
         response: Option<Fetched>,
     ) -> Result<(), IngestError> {
         if batch.entries.is_empty() {
             return Ok(());
         }
+        let keys = batch
+            .entries
+            .iter()
+            .filter_map(|saved| saved.item.raw_hash.as_ref().map(store::raw_key))
+            .collect();
+        self.expect_objects(keys, None).await?;
         let mut uploads = Vec::new();
         for Saved { item, .. } in &mut batch.entries {
             let raw = Bytes::from(std::mem::take(&mut item.raw));
@@ -131,6 +138,7 @@ impl Ingest {
                 Ok::<_, std::io::Error>((warc::key(&response, &record)?, record))
             })
             .await??;
+            self.expect_objects(vec![key.clone()], Some(feed)).await?;
             self.store.put(&key, record.into()).await?;
             batch.warc_key = Some(key);
         }
@@ -186,6 +194,15 @@ impl Ingest {
 
     /// Fills one page of inboxes and queues the next, if there is one.
     async fn deliver(&self, tx: &mut PgConnection, page: Fanout) -> Result<(), IngestError> {
+        // A takedown either waits for this or is seen here.
+        let live =
+            sqlx::query("SELECT FROM app.feeds WHERE id = $1 AND taken_down_at IS NULL FOR SHARE")
+                .bind(page.feed)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if live.is_none() {
+            return Ok(());
+        }
         let last: Option<Uuid> = sqlx::query_scalar("SELECT app.deliver($1, $2, $3, $4)")
             .bind(page.feed)
             .bind(&page.items)

@@ -1,7 +1,7 @@
 //! Background worker: polls feeds, delivers items, processes webhooks, classifies
 //! and scores items, keeps the search index up to date, follows subscriptions to
-//! paid plans, sends notifications and queued email, and deletes expired rows. It
-//! serves `/healthz` on its loopback interface only.
+//! paid plans, sends notifications and queued email, and deletes what expired and
+//! what belonged to deleted tenants. It serves `/healthz` on its loopback interface only.
 
 use std::{
     net::SocketAddr,
@@ -39,6 +39,9 @@ const OWN_CONCURRENCY: usize = 8;
 const PURGE_EVERY: Duration = Duration::from_mins(15);
 /// Items deleted in one go, so that no transaction takes long.
 const EXPIRE_BATCH: i32 = 2000;
+/// Often, because what somebody had deleted should go soon. If there is nothing,
+/// it costs little to find out.
+const COLLECT_EVERY: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -94,6 +97,11 @@ async fn main() -> anyhow::Result<()> {
     jobs.spawn(indexer.run(stopping.clone()));
     jobs.spawn(pusher.run(stopping.clone()));
     jobs.spawn(purge_expired(pool.clone(), stopping.clone()));
+    jobs.spawn(collect_garbage(
+        ingest.clone(),
+        pool.clone(),
+        stopping.clone(),
+    ));
     if let Some(billing) = billing {
         jobs.spawn(billing.run(stopping.clone()));
     }
@@ -201,6 +209,31 @@ async fn purge_expired(pool: PgPool, mut stopping: watch::Receiver<bool>) {
         }
         tokio::select! {
             () = sleep(PURGE_EVERY) => {}
+            _ = stopping.changed() => {}
+        }
+    }
+}
+
+/// Deletes what is left of deleted tenants and of feeds that were taken down, in
+/// the database first and then in the object store.
+async fn collect_garbage(ingest: Arc<Ingest>, pool: PgPool, mut stopping: watch::Receiver<bool>) {
+    while !*stopping.borrow() {
+        let rows: Result<i32, _> = sqlx::query_scalar("SELECT app.collect_garbage($1)")
+            .bind(EXPIRE_BATCH)
+            .fetch_one(&pool)
+            .await;
+        if let Err(error) = &rows {
+            tracing::error!(%error, "deleting garbage failed");
+        }
+        let objects = ingest.delete_objects().await;
+        if let Err(error) = &objects {
+            tracing::error!(%error, "deleting objects failed");
+        }
+        if matches!((rows, objects), (Ok(rows), Ok(more)) if rows > 0 || more) {
+            continue;
+        }
+        tokio::select! {
+            () = sleep(COLLECT_EVERY) => {}
             _ = stopping.changed() => {}
         }
     }

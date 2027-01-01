@@ -3,9 +3,14 @@
 use std::collections::HashSet;
 
 use feed_crypto::{KeyRing, Token};
-use feed_db::{TenantTx, keystore::KeyError};
+use feed_db::{
+    TenantTx,
+    audit::{self, Actor},
+    keystore::KeyError,
+};
 use feed_fetch::UrlError;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use sqlx::{FromRow, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -35,6 +40,8 @@ pub enum SubscriptionError {
     Name,
     #[error("no such subscription")]
     NotFound,
+    #[error("the source was taken down")]
+    TakenDown,
     #[error(transparent)]
     Key(#[from] KeyError),
     #[error(transparent)]
@@ -53,7 +60,7 @@ pub struct Subscription {
     pub poll_minutes: Option<i32>,
     /// Its items are P1 at once, without being classified.
     pub allowlisted: bool,
-    /// `pending`, `healthy`, `degraded` or `down`.
+    /// `pending`, `healthy`, `degraded`, `down` or `taken_down`.
     pub health: String,
     pub last_error: Option<String>,
     #[serde(with = "time::serde::rfc3339::option")]
@@ -61,11 +68,14 @@ pub struct Subscription {
 }
 
 /// Settings of a subscription. `None` leaves one as it is.
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct Changes {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub poll_minutes: Option<i32>,
     /// Applies to items delivered from now on.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowlisted: Option<bool>,
 }
 
@@ -95,7 +105,9 @@ pub async fn add(
     allowlisted: bool,
 ) -> Result<Uuid, SubscriptionError> {
     let source = Source::parse(url)?;
-    let feed = ensure_feed(tx, &source, None).await?;
+    let feed = ensure_feed(tx, &source, None)
+        .await?
+        .ok_or(SubscriptionError::TakenDown)?;
     subscribe(tx, feed, allowlisted).await?;
     backfill(tx, feed, BACKFILL).await?;
     Ok(feed)
@@ -119,10 +131,12 @@ pub struct Added {
     pub known: usize,
     /// The plan has no room for them.
     pub left_out: usize,
+    /// They may not be fetched.
+    pub refused: usize,
 }
 
 /// Subscribes to those of `wanted` that are new, in this order, until the plan
-/// is full.
+/// is full. The audit log says who did it and `from` what.
 ///
 /// # Errors
 /// If the database is unavailable. Some sources may have been added then.
@@ -130,6 +144,8 @@ pub async fn add_all(
     pool: &PgPool,
     tenant: Uuid,
     wanted: &[Wanted],
+    by: Actor,
+    from: &[&str],
 ) -> Result<Added, SubscriptionError> {
     let mut tx = TenantTx::begin(pool, tenant).await?;
     lock(&mut tx).await?;
@@ -152,10 +168,11 @@ pub async fn add_all(
         .iter()
         .filter(|one| have.insert(one.source.url.clone()))
         .collect();
-    let result = Added {
+    let mut result = Added {
         added: new.len().min(room),
         known: wanted.len() - new.len(),
         left_out: new.len().saturating_sub(room),
+        refused: 0,
     };
     new.truncate(room);
     // In the same order everywhere, or two tenants adding the same feeds could
@@ -163,7 +180,11 @@ pub async fn add_all(
     new.sort_by(|a, b| a.source.url.cmp(&b.source.url));
     let mut feeds = Vec::with_capacity(new.len());
     for one in new {
-        let feed = ensure_feed(&mut tx, &one.source, one.title).await?;
+        let Some(feed) = ensure_feed(&mut tx, &one.source, one.title).await? else {
+            result.added -= 1;
+            result.refused += 1;
+            continue;
+        };
         sqlx::query(
             "INSERT INTO app.subscriptions (tenant_id, feed_id, poll_override)
              VALUES ($1, $2, make_interval(mins => $3))",
@@ -176,6 +197,10 @@ pub async fn add_all(
         feeds.push(feed);
     }
     limit_sources(&mut tx).await?;
+    if result.added > 0 {
+        let details = json!({ "from": from, "count": result.added });
+        audit::record(&mut tx, "source.added_several", by, details).await?;
+    }
     tx.commit().await?;
 
     // One by one: this takes a lock on the feed, which a poll that is delivering
@@ -216,17 +241,20 @@ pub async fn add_webhook(
         url: format!("webhook:{}", Uuid::new_v4()),
         host: "webhook".to_owned(),
     };
-    let feed = ensure_feed(tx, &source, Some(&title)).await?;
+    let feed = ensure_feed(tx, &source, Some(&title))
+        .await?
+        .ok_or(SubscriptionError::TakenDown)?;
     subscribe(tx, feed, false).await?;
     let secret = webhook::create_secret(tx, ring, feed).await?;
     Ok((feed, secret))
 }
 
+/// `None` if the source was taken down.
 async fn ensure_feed(
     tx: &mut TenantTx,
     source: &Source,
     title: Option<&str>,
-) -> Result<Uuid, sqlx::Error> {
+) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar("SELECT app.ensure_feed($1, $2, $3, $4, $5)")
         .bind(Uuid::new_v4())
         .bind(&source.url)
@@ -336,4 +364,26 @@ pub async fn remove(tx: &mut TenantTx, feed: Uuid) -> Result<(), SubscriptionErr
         return Err(SubscriptionError::NotFound);
     }
     limit_sources(tx).await
+}
+
+/// What the audit log says about a source. Not its address, because that may
+/// hold a key, and the log cannot forget.
+///
+/// # Errors
+/// [`SubscriptionError::NotFound`] if the tenant does not have it.
+pub async fn describe(
+    tx: &mut TenantTx,
+    feed: Uuid,
+) -> Result<serde_json::Value, SubscriptionError> {
+    let (url, title): (String, Option<String>) = sqlx::query_as(
+        "SELECT f.url, f.title FROM app.subscriptions s JOIN app.feeds f ON f.id = s.feed_id
+         WHERE s.feed_id = $1",
+    )
+    .bind(feed)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(SubscriptionError::NotFound)?;
+    let url = url::Url::parse(&url).ok();
+    let host = url.as_ref().and_then(|url| url.host_str());
+    Ok(json!({ "id": feed, "host": host, "title": title }))
 }

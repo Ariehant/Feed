@@ -2,23 +2,12 @@
 // Team plan.
 
 import assert from "node:assert/strict";
-import { createHmac, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { after, before, describe, test } from "node:test";
-import { OWNER, call, launch, mailedLink, signIn, until, visitor } from "./setup.js";
+import { OWNER, call, launch, mailedLink, signIn, totp, until, visitor } from "./setup.js";
 
 const password = randomBytes(16).toString("hex");
-
-/** RFC 6238 with the defaults that every authenticator app has. */
-function totp(secret, at = Date.now()) {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-  const bits = [...secret.replaceAll(/[\s=]/g, "")].map((char) => alphabet.indexOf(char).toString(2).padStart(5, "0")).join("");
-  const key = Buffer.from(bits.match(/.{8}/g).map((byte) => Number.parseInt(byte, 2)));
-  const counter = Buffer.alloc(8);
-  counter.writeBigUInt64BE(BigInt(Math.floor(at / 30_000)));
-  const mac = createHmac("sha1", key).update(counter).digest();
-  const offset = mac.at(-1) & 15;
-  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
-}
 
 describe("accounts and settings", () => {
   let browser;
@@ -239,6 +228,28 @@ describe("accounts and settings", () => {
     await page.getByRole("button", { name: "Pay, change or cancel" }).click();
     await page.waitForURL("/app/billing?changed");
     await page.getByText("Renews on").waitFor();
+  });
+
+  test("the audit log and the export", async () => {
+    const page = await open();
+    await signIn(page, OWNER);
+    await page.getByRole("link", { name: "Audit log" }).click();
+    const entry = page.getByRole("row", { name: "Own model set" }).first();
+    await entry.getByText("host llm.example.com").waitFor();
+    await entry.getByText(OWNER.email).waitFor();
+    const rows = await page.getByRole("row").count();
+    if (rows > 100) {
+      await page.getByRole("button", { name: "Older" }).click();
+      await until(async () => await page.getByRole("row").count() > rows, "older entries");
+    }
+    await page.getByRole("link", { name: "Settings" }).click();
+    const download = page.waitForEvent("download");
+    await page.getByRole("link", { name: "Download" }).click();
+    const file = await download;
+    assert.equal(file.suggestedFilename(), "feed-export.json");
+    const all = JSON.parse(await readFile(await file.path(), "utf8"));
+    assert.ok(all.people.some(({ email }) => email === OWNER.email));
+    assert.ok(all.items.some(({ title }) => title === "Smoke advisory"));
   });
 
   test("addresses that do not exist", async () => {

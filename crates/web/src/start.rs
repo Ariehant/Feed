@@ -52,14 +52,6 @@ struct Chosen {
     packs: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct Imported {
-    #[serde(flatten)]
-    added: Added,
-    /// Entries with an address that may not be fetched.
-    refused: usize,
-}
-
 async fn list(
     State(state): AppStateRef,
     Manager(session): Manager,
@@ -86,7 +78,9 @@ async fn add(
         return Err(ApiError::NotFound);
     }
     let wanted = packs::choose(&body.packs).ok_or(ApiError::NotFound)?;
-    let added = subscriptions::add_all(&state.pool, session.tenant_id, &wanted).await?;
+    let from: Vec<&str> = body.packs.iter().map(String::as_str).collect();
+    let by = session.actor();
+    let added = subscriptions::add_all(&state.pool, session.tenant_id, &wanted, by, &from).await?;
     Ok(Json(added))
 }
 
@@ -94,15 +88,15 @@ async fn import(
     State(state): AppStateRef,
     Manager(session): Manager,
     body: Bytes,
-) -> Result<Json<Imported>, ApiError> {
+) -> Result<Json<Added>, ApiError> {
     // Up to 1 MiB of XML: too long for a thread that answers others.
     let parsed = tokio::task::spawn_blocking(move || opml::parse(&body)).await;
     let found = parsed.map_err(|error| ApiError::Ingest(error.into()))??;
-    let added = subscriptions::add_all(&state.pool, session.tenant_id, &found.feeds).await?;
-    Ok(Json(Imported {
-        added,
-        refused: found.refused,
-    }))
+    let (tenant, by) = (session.tenant_id, session.actor());
+    let mut added =
+        subscriptions::add_all(&state.pool, tenant, &found.feeds, by, &["opml"]).await?;
+    added.refused += found.refused;
+    Ok(Json(added))
 }
 
 /// The introduction is over, whether it was finished or skipped.

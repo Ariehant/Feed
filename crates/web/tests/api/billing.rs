@@ -538,12 +538,52 @@ async fn a_lost_message_and_an_outage_only_delay_things() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
-async fn a_plan_given_by_hand_survives_looking_around() {
+async fn a_plan_set_by_the_operator_stays_whatever_is_paid() {
     let mut shopper = Shopper::new().await;
-    execute("UPDATE app.tenants SET plan = 'team' WHERE id = (SELECT tenant_id FROM app.users WHERE email = $1)", &shopper.email).await;
     shopper.order("pro_month").await.expect(StatusCode::OK);
-    shopper.stripe_says(&[]).await;
-    assert_eq!(shopper.plan_and_status().await, pair("team", "active"));
+    shopper.stripe_says(&[("prod_pro", "active")]).await;
+    assert_eq!(shopper.plan_and_status().await, pair("pro", "active"));
+    let email = shopper.email.clone();
+    let set = async |plan: Option<&str>| {
+        let done: bool = sqlx::query_scalar(
+            "SELECT app.set_plan((SELECT tenant_id FROM app.users WHERE email = $1), $2)",
+        )
+        .bind(&email)
+        .bind(plan)
+        .fetch_one(&mut connect("feed_superadmin").await)
+        .await
+        .unwrap();
+        assert!(done);
+    };
+    set(Some("team")).await;
+    for subscriptions in [
+        &[("prod_pro", "active")][..],
+        &[("prod_pro", "past_due")],
+        &[],
+    ] {
+        shopper.stripe_says(subscriptions).await;
+        if subscriptions
+            .iter()
+            .any(|(_, status)| *status == "past_due")
+        {
+            shopper.unpaid_for(20).await;
+        }
+        assert_eq!(shopper.plan_and_status().await, pair("team", "active"));
+    }
+    assert_eq!(shopper.plan().await["fixed"], true);
+    shopper
+        .order("pro_month")
+        .await
+        .expect_error(StatusCode::CONFLICT, "plan_fixed");
+
+    // Back to what is paid for: nothing, and then something.
+    set(None).await;
+    assert_eq!(shopper.plan_and_status().await, pair("free", "active"));
+    set(Some("free")).await;
+    shopper.stripe_says(&[("prod_pro", "active")]).await;
+    assert_eq!(shopper.plan_and_status().await, pair("free", "active"));
+    set(None).await;
+    assert_eq!(shopper.plan_and_status().await, pair("pro", "active"));
 }
 
 #[tokio::test]

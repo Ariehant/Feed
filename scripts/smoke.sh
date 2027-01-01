@@ -10,6 +10,7 @@ export FEED_PUBLIC_URL=$base FEED_MAIL_PORT=${FEED_SMOKE_MAIL_PORT:-58025}
 export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
 export FEED_MODEL_ENDPOINT=http://model:8000/v1 FEED_MODEL_NAME=smoke-model FEED_MODEL_CONTEXT_TOKENS=8192
 export FEED_NTFY_URL=http://ntfy:8080
+export FEED_ADMIN_ALLOW=
 export FEED_STRIPE_PRODUCT_PRO=prod_pro FEED_STRIPE_PRODUCT_TEAM=prod_team
 files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
@@ -56,6 +57,7 @@ api() {
         --header "x-csrf-token: ${csrf:-}" --header 'content-type: application/json' \
         ${3:+--data "$3"} "$base$path"
 }
+sql() { compose exec -T postgres psql --username postgres --dbname feed --tuples-only --no-align --command "$1"; }
 # mailed_token <subject>: waits for a mail and prints the token in its link.
 mailed_token() {
     local mail="http://127.0.0.1:$FEED_MAIL_PORT/api/v1" id
@@ -96,7 +98,7 @@ auth-access: ["feed:feed-*:write-only"]
 auth-tokens: ["feed:$(<"$FEED_SECRETS_DIR/ntfy_token")"]
 EOF
 chmod 0444 "$FEED_SECRETS_DIR"/ntfy_*
-compose up --detach --wait web worker search caddy mail objects feeds model stripe ntfy
+compose up --detach --wait web worker console search caddy mail objects feeds model stripe ntfy
 
 for _ in {1..20}; do
     compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
@@ -104,6 +106,11 @@ for _ in {1..20}; do
 done
 wait_for_status 200
 pass "/healthz answers over verified TLS"
+
+for path in /admin /admin/admin.js /admin/api/state; do
+    [[ $(status "$base$path") == 404 ]] || fail "$path is not hidden"
+done
+pass "nobody sees the console until an address is allowed"
 
 headers=$(curl --noproxy '*' --silent --head --cacert "$work/ca.crt" "$base/missing" | tr -d '\r')
 for expected in \
@@ -219,7 +226,7 @@ pass "search finds the item"
 price=$(api GET /api/prices | jq --raw-output '.[] | select(.plan == "team") | .price')
 [[ $(api POST /api/billing/checkout "{\"price\": \"$price\"}" | jq --raw-output .url) == "$base/app/billing?ordered" ]] ||
     fail "ordering does not lead to the payment page"
-customer=$(compose exec -T postgres psql --username postgres --dbname feed --tuples-only --no-align --command \
+customer=$(sql \
     "SELECT stripe_customer_id FROM app.tenants WHERE id = (SELECT tenant_id FROM app.users WHERE email = '$email')")
 [[ $(api GET /api/plan | jq --raw-output .name) == free ]] || fail "a plan was given away"
 compose exec -T stripe touch "/state/$customer"
@@ -248,9 +255,12 @@ pass "no secrets in the database"
 # The app itself, in a browser that trusts exactly this server's key.
 npm --prefix scripts/e2e ci --ignore-scripts --no-audit --no-fund --silent
 spki=$(tls -tls1_2 | openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64)
-E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAIL=$email E2E_PASSWORD=$password \
-    NODE_EXTRA_CA_CERTS=$work/ca.crt NO_PROXY=localhost,127.0.0.1 \
-    npm --prefix scripts/e2e test >"$work/e2e" 2>&1 || fail "$(<"$work/e2e")"
+browser_tests() {
+    E2E_BASE=$base E2E_MAIL=http://127.0.0.1:$FEED_MAIL_PORT E2E_SPKI=$spki E2E_EMAIL=$email E2E_PASSWORD=$password \
+        NODE_EXTRA_CA_CERTS=$work/ca.crt NO_PROXY=localhost,127.0.0.1 \
+        npm --prefix scripts/e2e run "$1" >"$work/e2e" 2>&1 || fail "$(<"$work/e2e")"
+}
+browser_tests test
 pass "the app works in a browser: $(sed -n 's/^ℹ pass //p' "$work/e2e") tests"
 
 # Rotate the master key: add a new one, re-wrap, then drop the old one.
@@ -259,7 +269,9 @@ old_key=$(<"$FEED_SECRETS_DIR/kek")
 printf '%s\n%s\n' "$new_key" "$old_key" >"$FEED_SECRETS_DIR/kek"
 compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewrap")"
 printf '%s\n' "$new_key" >"$FEED_SECRETS_DIR/kek"
-compose up --detach --wait --force-recreate web worker 2>/dev/null
+# Docker's own addresses, one of which the proxy sees.
+export FEED_ADMIN_ALLOW=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
+compose up --detach --wait --force-recreate web worker console 2>/dev/null
 wait_for_status 200
 api POST /password/forgot "{\"email\": \"$email\"}"
 token=$(mailed_token "Reset your password")
@@ -273,6 +285,27 @@ if api GET /me >/dev/null 2>&1; then fail "promotion left a session alive"; fi
 login "$password" >/dev/null
 [[ $(api GET /me | jq .totp_enrolment_required) == true ]] || fail "superadmin without a second factor"
 pass "a new superadmin must enrol a second factor"
+
+# The server removes directories that are empty.
+originals() { compose exec -T objects find /data/feed -type f '(' -path '*/raw/*' -o -path '*/warc/*' ')' | sort; }
+originals >"$work/originals"
+browser_tests test:console
+pass "the console works in a browser: $(sed -n 's/^ℹ pass //p' "$work/e2e") tests"
+# The feed that was taken down had originals, which go after an hour.
+for _ in {1..40}; do
+    sql "UPDATE app.object_trash SET at = at - interval '2 hours'" >/dev/null
+    gone=$(originals | comm -23 "$work/originals" - | wc -l)
+    ((gone >= 2)) && break
+    sleep 1
+done
+((gone >= 2)) || fail "the originals of a feed that was taken down are still there"
+[[ $(sql "SELECT count(*) FROM app.items WHERE title = 'Smoke advisory'") == 0 ]] || fail "its items are still there"
+pass "a feed that was taken down leaves nothing behind"
+
+compose run --rm admin check-audit >"$work/check" 2>&1 || fail "$(<"$work/check")"
+sql "SET session_replication_role = replica; UPDATE app.audit_log SET action = 'x.x' WHERE seq = 1" >/dev/null
+if compose run --rm admin check-audit >/dev/null 2>&1; then fail "a changed audit log was not noticed"; fi
+pass "a change to the audit log is noticed"
 
 compose logs >"$work/logs" 2>&1
 if leak=$(find_secret "$work/logs"); then fail "$leak is in the logs"; fi
@@ -292,8 +325,8 @@ compose start pgbouncer 2>/dev/null
 wait_for_status 200
 pass "/healthz follows database availability"
 
-compose stop web worker 2>/dev/null
-for service in web worker; do
+compose stop web worker console 2>/dev/null
+for service in web worker console; do
     code=$(docker inspect --format '{{.State.ExitCode}}' "$(compose ps --all --quiet "$service")")
     [[ $code == 0 ]] || fail "$service exited with $code on SIGTERM"
 done

@@ -20,7 +20,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use crate::{
     AppState,
     error::ApiError,
-    extract::{Account, Payer},
+    extract::{Account, Owner},
     feeds::begin,
 };
 
@@ -87,6 +87,8 @@ struct Payment {
 #[derive(FromRow, Serialize)]
 struct Tenant {
     name: String,
+    /// Given by the operator, whatever is paid.
+    fixed: bool,
     /// `active`, `grace`, `read_only` or `paused`.
     status: String,
     /// Nothing is deleted for its age until then, because the plan changed.
@@ -124,7 +126,7 @@ async fn plan(
 ) -> Result<Json<Plan>, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     let tenant = sqlx::query_as(
-        "SELECT plan AS name, status,
+        "SELECT plan AS name, plan_fixed AS fixed, status,
                 CASE WHEN items_kept_until > now() THEN items_kept_until END AS items_kept_until
          FROM app.tenants",
     )
@@ -175,11 +177,20 @@ async fn prices(State(state): AppStateRef) -> Result<Json<Vec<Offer>>, ApiError>
 
 async fn checkout(
     State(state): AppStateRef,
-    Payer(session): Payer,
+    Owner(session): Owner,
     Json(order): Json<Order>,
 ) -> Result<Json<Elsewhere>, ApiError> {
     let shop = shop(&state)?;
     state.auth.count_order(&session).await?;
+    let mut tx = begin(&state, session.tenant_id).await?;
+    let fixed: bool = sqlx::query_scalar("SELECT plan_fixed FROM app.tenants")
+        .fetch_one(&mut *tx)
+        .await?;
+    drop(tx);
+    if fixed {
+        // They would pay for nothing.
+        return Err(ApiError::Other(StatusCode::CONFLICT, "plan_fixed"));
+    }
     let url = shop
         .checkout(&state.pool, session.tenant_id, &session.email, &order.price)
         .await?;
@@ -188,7 +199,7 @@ async fn checkout(
 
 async fn portal(
     State(state): AppStateRef,
-    Payer(session): Payer,
+    Owner(session): Owner,
 ) -> Result<Json<Elsewhere>, ApiError> {
     let shop = shop(&state)?;
     state.auth.count_order(&session).await?;

@@ -8,11 +8,13 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     routing::{get, post, put},
 };
+use feed_db::audit;
 use feed_push::{
     Channel,
     settings::{self, Push},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::{
@@ -91,6 +93,8 @@ async fn create_topic(
     let topic = settings::create_topic(&mut tx, &state.ring).await?;
     let url = state.ntfy.page(&topic);
     let (qr_size, qr_path) = draw_qr(&url)?;
+    let details = json!({ "channel": Channel::Ntfy.to_string() });
+    audit::record(&mut tx, "push.channel_set", session.actor(), details).await?;
     commit(tx).await?;
     let created = Topic {
         server: state.ntfy.host(),
@@ -110,6 +114,12 @@ async fn set_webhook(
 ) -> Result<Json<AddedWebhook>, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     let secret = settings::set_webhook(&mut tx, &state.ring, &body.url).await?;
+    let url = url::Url::parse(body.url.trim()).ok();
+    let details = json!({
+        "channel": Channel::Webhook.to_string(),
+        "host": url.as_ref().and_then(|url| url.host_str()),
+    });
+    audit::record(&mut tx, "push.channel_set", session.actor(), details).await?;
     commit(tx).await?;
     Ok(Json(AddedWebhook { secret }))
 }
@@ -122,6 +132,12 @@ async fn set_email(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     settings::set_email(&mut tx, session.user_id, body.on).await?;
+    let action = if body.on {
+        "push.email_on"
+    } else {
+        "push.email_off"
+    };
+    audit::record(&mut tx, action, session.actor(), json!({})).await?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -151,7 +167,10 @@ async fn remove(
     channel: Channel,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    settings::remove(&mut tx, channel).await?;
+    if settings::remove(&mut tx, channel).await? {
+        let details = json!({ "channel": channel.to_string() });
+        audit::record(&mut tx, "push.channel_removed", session.actor(), details).await?;
+    }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

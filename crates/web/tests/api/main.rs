@@ -3,6 +3,7 @@
 //! `scripts/test-db.sh`.
 #![allow(clippy::unwrap_used, reason = "integration test")]
 
+mod audit;
 mod billing;
 mod feeds;
 mod push;

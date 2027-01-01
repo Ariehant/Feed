@@ -29,6 +29,11 @@ services:
       FEED_S3_BUCKET: ${FEED_S3_BUCKET:?set to the bucket}
       FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:?set to the access key id}
       FEED_S3_SSE: ${FEED_S3_SSE:-AES256}
+  console:
+    build: !reset null
+    image: ${FEED_ADMIN_IMAGE:?set to name@sha256:digest}
+    environment:
+      FEED_PUBLIC_URL: https://${FEED_DOMAIN:?set to the public host name}
   admin:
     build: !reset null
     image: ${FEED_ADMIN_IMAGE:?set to name@sha256:digest}

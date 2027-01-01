@@ -145,18 +145,21 @@ impl Ingest {
             }
         };
         let mut tx = self.pool.begin().await?;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE app.feeds SET last_error = $2,
                  fail_count = CASE WHEN $2 IS NULL THEN 0 ELSE fail_count + 1 END,
                  last_success_at = CASE WHEN $2 IS NULL THEN now() ELSE last_success_at END
-             WHERE id = $1",
+             WHERE id = $1 AND taken_down_at IS NULL",
         )
         .bind(feed)
         .bind(failure)
         .execute(&mut *tx)
         .await?;
         let mut more = false;
-        if let Some(batch) = &batch {
+        // Otherwise the source is gone, and with it what came from there.
+        if updated.rows_affected() == 1
+            && let Some(batch) = &batch
+        {
             self.save(&mut tx, feed, batch).await?;
             more = batch.more;
         }

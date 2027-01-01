@@ -46,6 +46,10 @@ services:
   web:
     environment:
       FEED_STRIPE_URL: http://stripe:8000
+  console:
+    environment:
+      FEED_STRIPE_URL: http://stripe:8000
+    networks: [storage]
   worker:
     environment:
       FEED_STRIPE_URL: http://stripe:8000

@@ -28,6 +28,8 @@ pub(crate) const MAIL_IP: Limit = Limit::new("mail-ip", 10);
 pub(crate) const INVITE_TENANT: Limit = Limit::new("invite-tenant", 20);
 /// Each one is several calls to the payment provider.
 pub(crate) const ORDER_TENANT: Limit = Limit::new("order-tenant", 20);
+/// Each one reads everything that a tenant has.
+pub(crate) const EXPORT_TENANT: Limit = Limit::new("export-tenant", 10);
 
 impl Limit {
     const fn new(scope: &'static str, free: i32) -> Self {
@@ -102,7 +104,8 @@ impl Limit {
 }
 
 /// One subscriber usually controls a whole IPv6 /64, so that counts as one.
-pub(crate) fn ip_subject(ip: IpAddr) -> String {
+#[must_use]
+pub fn ip_subject(ip: IpAddr) -> String {
     match ip.to_canonical() {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() & !u128::from(u64::MAX)).to_string(),

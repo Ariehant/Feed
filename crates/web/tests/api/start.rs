@@ -45,7 +45,10 @@ async fn packs_are_added_as_far_as_the_plan_goes() {
     let chosen = || json!({ "packs": ["crypto", "blue"] });
     let added = browser.post("/api/packs", chosen()).await;
     let added = added.expect(StatusCode::OK).body;
-    assert_eq!(added, json!({ "added": 3, "known": 0, "left_out": 11 }));
+    assert_eq!(
+        added,
+        json!({ "added": 3, "known": 0, "left_out": 11, "refused": 0 })
+    );
     let feeds = browser.get("/api/feeds").await.body;
     let mut titles: Vec<_> = feeds
         .as_array()
@@ -75,7 +78,10 @@ async fn packs_are_added_as_far_as_the_plan_goes() {
         .await
         .expect(StatusCode::OK)
         .body;
-    assert_eq!(again, json!({ "added": 0, "known": 3, "left_out": 11 }));
+    assert_eq!(
+        again,
+        json!({ "added": 0, "known": 3, "left_out": 11, "refused": 0 })
+    );
     execute(
         "UPDATE app.tenants SET plan = 'pro'
          WHERE id = (SELECT tenant_id FROM app.users WHERE email = $1)",
@@ -87,7 +93,10 @@ async fn packs_are_added_as_far_as_the_plan_goes() {
         .await
         .expect(StatusCode::OK)
         .body;
-    assert_eq!(rest, json!({ "added": 11, "known": 3, "left_out": 0 }));
+    assert_eq!(
+        rest,
+        json!({ "added": 11, "known": 3, "left_out": 0, "refused": 0 })
+    );
     let feeds = browser.get("/api/feeds").await.body;
     assert!(
         feeds

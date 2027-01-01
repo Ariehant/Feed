@@ -10,7 +10,9 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Tables that may exist without a tenant, each for a stated reason.
-const NOT_TENANT_DATA: [&str; 3] = [
+const NOT_TENANT_DATA: [&str; 5] = [
+    "app.loose_items",  // ids of pool items that are about to be deleted
+    "app.object_trash", // names of objects that are about to be deleted
     "app.plans",        // the same for everybody, and nobody can change it
     "app.search_queue", // ids of pool items, without saying who has them
     "app.throttle",     // consulted before the tenant is known; holds only hashes
@@ -75,7 +77,7 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.oauth_identities (provider, subject, tenant_id, user_id)
          VALUES ('github', $2::uuid::text, $1, $2)",
         "INSERT INTO keystore.tenant_keys (tenant_id, version, kek_id, wrapped_dek)
-         VALUES ($1, 1, 'none', uuid_send($2))",
+         VALUES ($1, 1, 'test', uuid_send($2))",
         "INSERT INTO app.feeds (id, url, adapter, host)
          SELECT $2, 'https://example.com/' || $2::uuid, 'rss', 'x' WHERE $1::uuid IS NOT NULL",
         "INSERT INTO app.items (id, content_hash, title, body_clean)
@@ -110,6 +112,9 @@ async fn seed(db: &mut PgConnection) -> Uuid {
         "INSERT INTO app.push_schedule (tenant_id, next_daily_at, next_weekly_at)
          SELECT $1, 'infinity', 'infinity' WHERE $2::uuid IS NOT NULL",
         "INSERT INTO app.alerts (tenant_id, item_id, sent_at) VALUES ($1, $2, now())",
+        "INSERT INTO app.admin_access (session_id, tenant_id, expires_at) VALUES ($2, $1, now())",
+        "INSERT INTO app.audit_log (tenant_id, seq, at, actor_kind, action, details, hash)
+         VALUES ($1, 1, now(), 'user', 'x.x', '{}', uuid_send($2))",
         "INSERT INTO app.policies (tenant_id, keywords)
          SELECT $1, '{x}' WHERE $2::uuid IS NOT NULL",
     ] {
@@ -325,6 +330,18 @@ async fn the_pool_is_visible_only_through_own_rows() {
                     VALUES (gen_random_uuid(), $1, 'x@example.com', 'member') RETURNING 1)
          SELECT count(*) FROM w",
         "WITH w AS (DELETE FROM app.tenants WHERE id = $1 RETURNING 1) SELECT count(*) FROM w",
+        "WITH w AS (UPDATE app.tenants SET plan_fixed = true WHERE id = $1 RETURNING 1)
+         SELECT count(*) FROM w",
+        "SELECT count(app.set_plan($1, 'team'))",
+        "SELECT count(app.delete_tenant($1, NULL))",
+        "SELECT count(app.take_down($1, 'x'))",
+        "SELECT count(app.restore_feed($1))",
+        "SELECT count(app.retry_parked($1, $1))",
+        "SELECT count(app.collect_garbage(1)) WHERE $1::uuid IS NOT NULL",
+        "SELECT count(*) FROM app.audit_breaks() WHERE $1::uuid IS NOT NULL",
+        "SELECT count(*) FROM app.object_trash WHERE $1::uuid IS NOT NULL",
+        "WITH w AS (INSERT INTO app.admin_access VALUES ($1, $1, now()) RETURNING 1)
+         SELECT count(*) FROM w",
         "SELECT count(*) FROM app.search_queue WHERE $1::uuid IS NOT NULL",
         "SELECT count(app.queue_all_for_search()) WHERE $1::uuid IS NOT NULL",
         "WITH w AS (UPDATE app.model_usage SET calls = 0 WHERE tenant_id = $1 RETURNING 1)
@@ -445,17 +462,34 @@ async fn deleting_a_tenant_destroys_its_key_and_every_row() {
     assert_eq!(opened.unwrap().as_slice(), b"secret");
     tx.commit().await.unwrap();
 
-    let deleted = sqlx::query("DELETE FROM app.tenants WHERE id = $1")
-        .bind(tenant)
-        .execute(&mut connect("feed_superadmin").await)
+    let mut operator = connect("feed_superadmin").await;
+    let delete = "SELECT app.delete_tenant($1, NULL)";
+    for done in [true, false] {
+        let deleted: bool = sqlx::query_scalar(delete)
+            .bind(tenant)
+            .fetch_one(&mut operator)
+            .await
+            .unwrap();
+        assert_eq!(deleted, done);
+    }
+    // The key is gone at once, and with it the accounts.
+    let mut tx = TenantTx::begin(&web, tenant).await.unwrap();
+    let opened = keystore::open(&mut tx, &ring, Purpose::Email, &sealed).await;
+    assert!(matches!(opened.err(), Some(keystore::KeyError::Missing)));
+    drop(tx);
+    let users = "SELECT count(*) FROM app.users WHERE tenant_id = $1".to_owned();
+    assert_eq!(attempt(&mut db, users, tenant).await, Some(0));
+
+    // And all the rest soon after.
+    let worker = pool("feed_worker").await;
+    while sqlx::query_scalar::<_, i32>("SELECT app.collect_garbage(100)")
+        .fetch_one(&worker)
         .await
-        .unwrap();
-    assert_eq!(deleted.rows_affected(), 1);
+        .unwrap()
+        > 0
+    {}
     for Table { name, key } in tenant_tables(&mut db).await {
         let sql = format!("SELECT count(*) FROM {name} WHERE {key} = $1");
         assert_eq!(attempt(&mut db, sql, tenant).await, Some(0), "{name}");
     }
-    let mut tx = TenantTx::begin(&web, tenant).await.unwrap();
-    let opened = keystore::open(&mut tx, &ring, Purpose::Email, &sealed).await;
-    assert!(matches!(opened.err(), Some(keystore::KeyError::Missing)));
 }

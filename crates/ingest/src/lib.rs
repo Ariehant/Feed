@@ -2,6 +2,7 @@
 //! what is new, and delivers it to their inboxes.
 
 pub mod adapter;
+mod garbage;
 pub mod inbox;
 mod item;
 mod limits;

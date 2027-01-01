@@ -36,6 +36,8 @@ pub enum ApiError {
     Billing(BillingError),
     Push(PushError),
     Opml(OpmlError),
+    /// Anything else, from elsewhere.
+    Other(StatusCode, &'static str),
 }
 
 impl From<PushError> for ApiError {
@@ -106,6 +108,7 @@ fn internal(cause: &dyn std::fmt::Display) -> (StatusCode, &'static str) {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
+            Self::Other(status, code) => (*status, *code),
             Self::Csrf => (StatusCode::FORBIDDEN, "csrf"),
             Self::NotSignedIn => (StatusCode::UNAUTHORIZED, "not_signed_in"),
             Self::TotpRequired => (StatusCode::FORBIDDEN, "totp_enrolment_required"),
@@ -147,6 +150,7 @@ impl IntoResponse for ApiError {
                 SubscriptionError::Exists => (StatusCode::CONFLICT, "already_subscribed"),
                 SubscriptionError::TooMany => (StatusCode::CONFLICT, "too_many_feeds"),
                 SubscriptionError::NotFound => (StatusCode::NOT_FOUND, "not_found"),
+                SubscriptionError::TakenDown => (StatusCode::FORBIDDEN, "taken_down"),
                 SubscriptionError::Key(cause) => internal(cause),
                 SubscriptionError::Database(cause) => internal(cause),
             },

@@ -70,11 +70,13 @@ pub async fn pool(role: &str) -> PgPool {
     pooled(role).lazy_pool()
 }
 
+/// The master key of [`key_ring`].
+pub const KEK: &str = "test:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
+
 /// The same key ring for every test, since they share a database.
 #[must_use]
 pub fn key_ring() -> Arc<KeyRing> {
-    let text = "test:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc=";
-    Arc::new(KeyRing::parse(&SecretString::from(text)).unwrap())
+    Arc::new(KeyRing::parse(&SecretString::from(KEK)).unwrap())
 }
 
 /// Settings for connecting to the search server, as the web process and as the

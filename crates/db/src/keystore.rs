@@ -1,7 +1,7 @@
 //! Stores wrapped DEKs, and seals and opens values with them.
 
 use feed_crypto::{CryptoError, Dek, KeyRing, Purpose, WrappedDek};
-use sqlx::PgConnection;
+use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
 
 use crate::TenantTx;
@@ -22,7 +22,10 @@ pub enum KeyError {
 /// # Errors
 /// If the tenant already has one, or the database fails.
 pub async fn create(tx: &mut TenantTx, ring: &KeyRing) -> Result<(), KeyError> {
-    let (_, wrapped) = ring.generate_dek(tx.tenant());
+    insert(tx, ring.generate_dek(tx.tenant(), 1).1).await
+}
+
+async fn insert(tx: &mut TenantTx, wrapped: WrappedDek) -> Result<(), KeyError> {
     sqlx::query(
         "INSERT INTO keystore.tenant_keys (tenant_id, version, kek_id, wrapped_dek)
          VALUES ($1, $2, $3, $4)",
@@ -46,6 +49,11 @@ pub async fn seal(
     purpose: Purpose,
     plaintext: &[u8],
 ) -> Result<Vec<u8>, KeyError> {
+    // Lets a rotation wait for whatever is sealed here, and the other way round.
+    sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('app.keys' || $1::text, 0))")
+        .bind(tx.tenant())
+        .execute(&mut **tx)
+        .await?;
     Ok(load(tx, ring, None).await?.seal(purpose, plaintext))
 }
 
@@ -66,9 +74,11 @@ pub async fn open(
 async fn load(tx: &mut TenantTx, ring: &KeyRing, version: Option<i32>) -> Result<Dek, KeyError> {
     let row: Option<(i32, String, Vec<u8>)> = sqlx::query_as(
         "SELECT version, kek_id, wrapped_dek FROM keystore.tenant_keys
-         WHERE $1::int IS NULL OR version = $1
+         WHERE tenant_id = $1 AND ($2::int IS NULL OR version = $2)
          ORDER BY version DESC LIMIT 1",
     )
+    // Row level security says the same, but does not apply to an operator.
+    .bind(tx.tenant())
     .bind(version)
     .fetch_optional(&mut **tx)
     .await?;
@@ -79,6 +89,77 @@ async fn load(tx: &mut TenantTx, ring: &KeyRing, version: Option<i32>) -> Result
         bytes,
     };
     Ok(ring.unwrap(tx.tenant(), &wrapped)?)
+}
+
+type PurposeOf = fn(&str) -> Option<Purpose>;
+/// Where sealed values are kept: the table, what tells its rows apart within a
+/// tenant, the column, and what the value is for.
+const SEALED: [(&str, &str, &str, PurposeOf); 5] = [
+    ("app.users", "id", "totp_secret", user_purpose),
+    ("app.users", "id", "totp_pending", user_purpose),
+    ("app.webhooks", "feed_id", "secret", |feed| {
+        feed.parse().ok().map(Purpose::WebhookSecret)
+    }),
+    ("app.model_settings", "tenant_id", "api_key", |_| {
+        Some(Purpose::ModelKey)
+    }),
+    ("app.push_channels", "kind", "address", |kind| match kind {
+        "ntfy" => Some(Purpose::PushTopic),
+        "webhook" => Some(Purpose::PushWebhook),
+        _ => None,
+    }),
+];
+
+fn user_purpose(user: &str) -> Option<Purpose> {
+    user.parse().ok().map(Purpose::Totp)
+}
+
+/// Gives the transaction's tenant a new DEK and seals everything stored with it
+/// anew. Earlier keys still open what is queued, until they are deleted a week
+/// later. Returns the version of the new key. Needs the `feed_superadmin` role.
+///
+/// # Errors
+/// If a value cannot be opened, or the database fails. Then nothing changed.
+pub async fn rotate(tx: &mut TenantTx, ring: &KeyRing) -> Result<i32, KeyError> {
+    let tenant = tx.tenant();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('app.keys' || $1::text, 0))")
+        .bind(tenant)
+        .execute(&mut **tx)
+        .await?;
+    let old = load(tx, ring, None).await?;
+    let (new, wrapped) = ring.generate_dek(tenant, old.version() + 1);
+    insert(tx, wrapped).await?;
+    sqlx::query(
+        "UPDATE keystore.tenant_keys SET retired_at = now()
+         WHERE tenant_id = $1 AND version < $2 AND retired_at IS NULL",
+    )
+    .bind(tenant)
+    .bind(new.version())
+    .execute(&mut **tx)
+    .await?;
+    for (table, key, column, purpose) in SEALED {
+        let select = format!(
+            "SELECT {key}::text, {column} FROM {table}
+             WHERE tenant_id = $1 AND {column} IS NOT NULL FOR NO KEY UPDATE"
+        );
+        let update =
+            format!("UPDATE {table} SET {column} = $3 WHERE tenant_id = $1 AND {key}::text = $2");
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(AssertSqlSafe(select))
+            .bind(tenant)
+            .fetch_all(&mut **tx)
+            .await?;
+        for (row, sealed) in rows {
+            let purpose = purpose(&row).ok_or(CryptoError::Format)?;
+            let value = open(tx, ring, purpose, &sealed).await?;
+            sqlx::query(AssertSqlSafe(update.clone()))
+                .bind(tenant)
+                .bind(row)
+                .bind(new.seal(purpose, &value))
+                .execute(&mut **tx)
+                .await?;
+        }
+    }
+    Ok(new.version())
 }
 
 /// Re-wraps every DEK that is not under the active KEK, and returns how many

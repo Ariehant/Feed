@@ -1,4 +1,4 @@
-//! Object storage for originals. Objects are never changed once written.
+//! Object storage for originals. Objects are never changed, only deleted.
 
 use std::{
     collections::HashMap,
@@ -117,6 +117,24 @@ impl Store {
         }
     }
 
+    /// Deletes an object, if it exists.
+    ///
+    /// # Errors
+    /// If the service is unavailable or refuses.
+    pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        match &*self.0 {
+            Backend::S3(s3) => match s3.send(Method::DELETE, key, Bytes::new()).await {
+                Err(StoreError::Status(StatusCode::NOT_FOUND)) => Ok(()),
+                result => result.map(drop),
+            },
+            Backend::Memory(objects) => {
+                let mut objects = objects.lock().unwrap_or_else(PoisonError::into_inner);
+                objects.remove(key);
+                Ok(())
+            }
+        }
+    }
+
     /// # Errors
     /// If the object does not exist or the service is unavailable.
     pub async fn get(&self, key: &str) -> Result<Bytes, StoreError> {
@@ -161,6 +179,10 @@ impl S3 {
                 action.headers_mut().insert(SSE_HEADER, algorithm);
             }
             action.sign(SIGNATURE_LIFETIME)
+        } else if method == Method::DELETE {
+            self.bucket
+                .delete_object(credentials, key)
+                .sign(SIGNATURE_LIFETIME)
         } else {
             self.bucket
                 .get_object(credentials, key)
@@ -204,7 +226,12 @@ mod tests {
             for status in statuses {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
-                while !request.ends_with(b"content") {
+                // Only a DELETE ends without a body.
+                let end = |request: &[u8]| {
+                    let deletes = request.starts_with(b"DELETE");
+                    request.ends_with(if deletes { b"\r\n\r\n" } else { b"content" })
+                };
+                while !end(&request) {
                     stream.read_buf(&mut request).await.unwrap();
                 }
                 log.lock()
@@ -247,6 +274,16 @@ mod tests {
         let error = store.put("k", "content".into()).await.unwrap_err();
         assert_eq!(error.to_string(), "status 403 Forbidden");
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_twice_is_no_failure() {
+        let (store, requests) = answering(&[204, 404, 403]).await;
+        store.delete("raw/ab/cd").await.unwrap();
+        store.delete("raw/ab/cd").await.unwrap();
+        assert!(store.delete("raw/ab/cd").await.is_err());
+        let request = requests.lock().unwrap().remove(0);
+        assert!(request.starts_with("DELETE /b/raw/ab/cd?"), "{request}");
     }
 
     #[tokio::test]

@@ -10,12 +10,13 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     routing::{get, patch, post},
 };
-use feed_db::TenantTx;
+use feed_db::{TenantTx, audit};
 use feed_ingest::{
     subscriptions::{self, Changes, Subscription, SubscriptionError},
     webhook,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 
@@ -96,6 +97,9 @@ async fn add(
 ) -> Result<(StatusCode, Json<Added>), ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     let id = subscriptions::add(&mut tx, &body.url, body.allowlisted).await?;
+    let mut details = subscriptions::describe(&mut tx, id).await?;
+    details["allowlisted"] = body.allowlisted.into();
+    audit::record(&mut tx, "source.added", session.actor(), details).await?;
     commit(tx).await?;
     Ok((StatusCode::CREATED, Json(Added { id })))
 }
@@ -108,6 +112,9 @@ async fn update(
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     subscriptions::update(&mut tx, feed, body).await?;
+    let mut details = subscriptions::describe(&mut tx, feed).await?;
+    details["now"] = json!(body);
+    audit::record(&mut tx, "source.changed", session.actor(), details).await?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -118,7 +125,9 @@ async fn remove(
     Path(feed): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
+    let details = subscriptions::describe(&mut tx, feed).await?;
     subscriptions::remove(&mut tx, feed).await?;
+    audit::record(&mut tx, "source.removed", session.actor(), details).await?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -130,6 +139,8 @@ async fn add_webhook(
 ) -> Result<(StatusCode, Json<AddedWebhook>), ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
     let (id, secret) = subscriptions::add_webhook(&mut tx, &state.ring, &body.name).await?;
+    let details = subscriptions::describe(&mut tx, id).await?;
+    audit::record(&mut tx, "source.webhook_created", session.actor(), details).await?;
     commit(tx).await?;
     let added = AddedWebhook {
         id,

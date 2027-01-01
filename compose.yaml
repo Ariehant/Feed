@@ -27,7 +27,7 @@ services:
       FEED_DOMAIN: ${FEED_DOMAIN:-localhost}
     ports: ["${FEED_HTTPS_PORT:-443}:443"]
     volumes: ["caddy-data:/data", "caddy-config:/config"]
-    networks: [public, frontend]
+    networks: [public, frontend, console]
     depends_on:
       web: { condition: service_healthy }
 
@@ -177,6 +177,38 @@ services:
       timeout: 3s
       retries: 10
 
+  # What superadmins see at /admin. Apart from web, because its role in the database
+  # may read every tenant's data.
+  console:
+    <<: *hardened
+    build: { context: ., target: admin }
+    command: ["serve"]
+    environment:
+      <<: *db-env
+      FEED_BIND: 0.0.0.0:8080
+      FEED_DB_HOST: postgres
+      FEED_DB_USER: feed_superadmin
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_superadmin_password
+      FEED_PUBLIC_URL: ${FEED_PUBLIC_URL:-https://localhost}
+      FEED_KEK_FILE: /run/secrets/kek
+      # Nobody, until it is set.
+      FEED_ADMIN_ALLOW: ${FEED_ADMIN_ALLOW:-}
+      # To end the subscription of a tenant that is deleted.
+      FEED_STRIPE_PRODUCT_PRO: ${FEED_STRIPE_PRODUCT_PRO:-}
+      FEED_STRIPE_PRODUCT_TEAM: ${FEED_STRIPE_PRODUCT_TEAM:-}
+      FEED_STRIPE_KEY_FILE: /run/secrets/stripe_key
+      FEED_STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/stripe_webhook_secret
+    secrets: [db_superadmin_password, kek, stripe_key, stripe_webhook_secret]
+    # egress: Stripe.
+    networks: [console, data, egress]
+    healthcheck:
+      test: ["CMD", "/feed-admin", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
   # docker compose run --rm admin <command>
   admin:
     <<: *hardened
@@ -238,6 +270,7 @@ networks:
   public:
   egress:
   frontend: { internal: true }
+  console: { internal: true }
   pool: { internal: true }
   data: { internal: true }
   search: { internal: true }

@@ -71,9 +71,6 @@ pub struct OwnModel {
 /// # Errors
 /// If the database is unavailable.
 pub async fn policy(tx: &mut TenantTx) -> Result<Policy, SettingsError> {
-    let keywords: Option<Vec<String>> = sqlx::query_scalar("SELECT keywords FROM app.policies")
-        .fetch_optional(&mut **tx)
-        .await?;
     let p1_last_day: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM app.tenant_items
          WHERE filed IN (true, false) AND priority = 1 AND delivered_at > now() - interval '1 day'",
@@ -81,17 +78,28 @@ pub async fn policy(tx: &mut TenantTx) -> Result<Policy, SettingsError> {
     .fetch_one(&mut **tx)
     .await?;
     Ok(Policy {
-        keywords: keywords.unwrap_or_default(),
+        keywords: policy_keywords(tx).await?,
         p1_last_day,
         too_many_p1: p1_last_day > P1_PER_DAY,
     })
 }
 
-/// Replaces the keywords. They apply to items scored from now on.
+/// How a list of keywords differs from the one before.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Changed {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// Replaces the keywords. They apply to items scored from now on. Returns what
+/// is different, if anything is.
 ///
 /// # Errors
 /// If there are too many, or one is too short or too long.
-pub async fn set_keywords(tx: &mut TenantTx, keywords: &[String]) -> Result<(), SettingsError> {
+pub async fn set_keywords(
+    tx: &mut TenantTx,
+    keywords: &[String],
+) -> Result<Option<Changed>, SettingsError> {
     let mut clean: Vec<String> = keywords
         .iter()
         .map(|keyword| feed_ingest::tidy(keyword, usize::MAX).to_lowercase())
@@ -105,6 +113,15 @@ pub async fn set_keywords(tx: &mut TenantTx, keywords: &[String]) -> Result<(), 
     if clean.len() > MAX_KEYWORDS || !clean.iter().all(fits) {
         return Err(SettingsError::Keywords);
     }
+    let before = policy_keywords(tx).await?;
+    let without = |all: &[String], other: &[String]| -> Vec<String> {
+        let only = all.iter().filter(|word| !other.contains(word));
+        only.cloned().collect()
+    };
+    let changed = Changed {
+        added: without(&clean, &before),
+        removed: without(&before, &clean),
+    };
     sqlx::query(
         "INSERT INTO app.policies (tenant_id, keywords) VALUES ($1, $2)
          ON CONFLICT (tenant_id) DO UPDATE SET keywords = EXCLUDED.keywords",
@@ -113,7 +130,15 @@ pub async fn set_keywords(tx: &mut TenantTx, keywords: &[String]) -> Result<(), 
     .bind(clean)
     .execute(&mut **tx)
     .await?;
-    Ok(())
+    let same = changed.added.is_empty() && changed.removed.is_empty();
+    Ok((!same).then_some(changed))
+}
+
+async fn policy_keywords(tx: &mut TenantTx) -> Result<Vec<String>, sqlx::Error> {
+    let found = sqlx::query_scalar("SELECT keywords FROM app.policies")
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(found.unwrap_or_default())
 }
 
 /// # Errors
@@ -181,13 +206,13 @@ pub async fn set_model(
     Ok(())
 }
 
-/// Returns to the shared model and forgets the key.
+/// Returns to the shared model and forgets the key. Returns whether there was one.
 ///
 /// # Errors
 /// If the database is unavailable.
-pub async fn remove_model(tx: &mut TenantTx) -> Result<(), SettingsError> {
-    sqlx::query("DELETE FROM app.model_settings")
+pub async fn remove_model(tx: &mut TenantTx) -> Result<bool, SettingsError> {
+    let removed = sqlx::query("DELETE FROM app.model_settings")
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(removed.rows_affected() > 0)
 }

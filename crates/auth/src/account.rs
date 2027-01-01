@@ -6,9 +6,10 @@
 use std::{future::Future, time::Duration};
 
 use feed_crypto::{Token, hash_credential};
-use feed_db::{TenantTx, keystore};
+use feed_db::{TenantTx, audit, keystore};
 use feed_mail::Email;
 use secrecy::SecretString;
+use serde_json::json;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -32,10 +33,16 @@ impl Auth {
         self.throttle_mail(&email, client).await?;
         password::check_policy(&self.http, &self.breaches, password).await?;
         let hash = self.hasher.hash(password).await?;
-        with_floor(self.record_signup(&email, &hash)).await
+        with_floor(self.record_signup(&email, &hash, client)).await
     }
 
-    async fn record_signup(&self, email: &str, hash: &str) -> Result<(), AuthError> {
+    async fn record_signup(
+        &self,
+        email: &str,
+        hash: &str,
+        client: &Client,
+    ) -> Result<(), AuthError> {
+        let mut is_new = false;
         let (mut tx, user, verified) = match self.tenant_for_email(email).await? {
             Some(tenant) => {
                 let mut tx = TenantTx::begin(&self.pool, tenant).await?;
@@ -48,7 +55,10 @@ impl Auth {
                 (tx, user, verified)
             }
             None => match self.create_account(email, false).await {
-                Ok((tx, user)) => (tx, user, false),
+                Ok((tx, user)) => {
+                    is_new = true;
+                    (tx, user, false)
+                }
                 // A simultaneous signup for this address won, and sends the mail.
                 Err(AuthError::Conflict) => return Ok(()),
                 Err(error) => return Err(error),
@@ -90,6 +100,10 @@ impl Auth {
             }
         };
         feed_mail::enqueue(&mut tx, &self.ring, &mail).await?;
+        if is_new {
+            let by = client.acting_as(user);
+            audit::record(&mut tx, "account.created", by, json!({})).await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -124,7 +138,6 @@ impl Auth {
             Some(cause) if cause.is_unique_violation() => AuthError::Conflict,
             _ => error.into(),
         })?;
-        tracing::info!(target: "audit", %tenant, %user, "account created");
         Ok((tx, user))
     }
 
@@ -133,7 +146,7 @@ impl Auth {
     ///
     /// # Errors
     /// [`AuthError::Token`] if the link is unknown, used or expired.
-    pub async fn verify_email(&self, token: &str) -> Result<(), AuthError> {
+    pub async fn verify_email(&self, token: &str, client: &Client) -> Result<(), AuthError> {
         let (mut tx, user, hash) = self.consume_token(token, "verify_email").await?;
         let updated = sqlx::query(
             "UPDATE app.users SET verified_at = now(), argon2_hash = $1
@@ -148,9 +161,14 @@ impl Auth {
             return Err(AuthError::Token);
         }
         delete_tokens(&mut tx, user).await?;
-        let tenant = tx.tenant();
+        audit::record(
+            &mut tx,
+            "account.verified",
+            client.acting_as(user),
+            json!({}),
+        )
+        .await?;
         tx.commit().await?;
-        tracing::info!(target: "audit", %tenant, %user, "email verified");
         Ok(())
     }
 
@@ -211,6 +229,7 @@ impl Auth {
         &self,
         token: &str,
         password: &SecretString,
+        client: &Client,
     ) -> Result<(), AuthError> {
         // Hashing is expensive, so it is not done for callers without a link.
         let known: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_token($1)")
@@ -231,9 +250,9 @@ impl Auth {
             .await?;
         delete_tokens(&mut tx, user).await?;
         session::delete_sessions(&mut tx, user, None).await?;
-        let tenant = tx.tenant();
+        let by = client.acting_as(user);
+        audit::record(&mut tx, "account.password_reset", by, json!({})).await?;
         tx.commit().await?;
-        tracing::info!(target: "audit", %tenant, %user, "password reset");
         Ok(())
     }
 
@@ -279,7 +298,7 @@ pub(crate) async fn delete_tokens(tx: &mut TenantTx, user: Uuid) -> Result<(), A
     Ok(())
 }
 
-async fn with_floor<T>(work: impl Future<Output = T>) -> T {
+pub(crate) async fn with_floor<T>(work: impl Future<Output = T>) -> T {
     let deadline = Instant::now() + RESPONSE_FLOOR;
     let result = work.await;
     tokio::time::sleep_until(deadline).await;

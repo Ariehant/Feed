@@ -50,6 +50,9 @@ export async function settings({ me, reload, reloadMe }) {
         })),
       secondFactor(me, reloadMe),
       model && ownModel(model, manages, reload),
+      manages && !me.totp_enrolment_required && h("section", { class: "card" }, h("h2", {}, "Your data"),
+        h("p", {}, "One JSON file with everything in this workspace: people, sources, policies, items and the audit log. Texts of items are left out, and keys, which nobody can read."),
+        h("a", { class: "button", href: "/api/export", download: "", "data-external": "" }, "Download")),
     ],
   };
 }
@@ -149,16 +152,21 @@ export async function billing({ me, params, reload }) {
   };
 }
 
-function subscription({ name, status, payment }, offers, manages) {
+function subscription({ name, fixed, status, payment }, offers, manages) {
   const card = h("section", { class: "card" });
   const compare = h("a", { href: "/pricing" }, "Compare the plans");
   const portal = (label, props) => button(label, () => visitStripe("/api/billing/portal"), props);
   if (payment.subscribed) {
     replace(card, h("h2", {}, "Subscription"),
+      fixed && h("p", { class: "note" }, "We set your plan for you, whatever your subscription is for."),
       payment.ends_at && h("p", {}, `Cancelled. ${planName(name)} stays until ${day(payment.ends_at)}, then you are on Free.`),
       status === "active" && payment.renews_at && h("p", {}, `Renews on ${day(payment.renews_at)}.`),
       manages && portal("Pay, change or cancel", { class: "primary" }),
       manages && h("p", { class: "quiet" }, "Opens a page of Stripe, who handle payments. Invoices are there, too."));
+    return card;
+  }
+  if (fixed) {
+    replace(card, h("h2", {}, "Your plan is set"), h("p", {}, `We gave you ${planName(name)}. There is nothing to pay.`), manages && payment.known && portal("Invoices"));
     return card;
   }
   const order = ({ price: id, ...offer }) => h("li", { class: "line" }, h("h3", {}, `${planName(offer.plan)}, ${price(offer)}`),

@@ -4,7 +4,7 @@ import { api, get } from "./api.js";
 import { ago, button, confirm, field, form, h, number, secret, toast } from "./dom.js";
 import { importList, packs } from "./start.js";
 
-const NAMES = { healthy: "Working", pending: "Not fetched yet", degraded: "Last try failed", down: "Down", paused: "Paused", suspended: "Waiting for room in your plan" };
+const NAMES = { healthy: "Working", pending: "Not fetched yet", degraded: "Last try failed", down: "Down", taken_down: "Taken down", paused: "Paused", suspended: "Waiting for room in your plan" };
 const ERRORS = {
   unreachable: "The server could not be reached.",
   not_allowed: "The address leads to somewhere that may not be fetched.",
@@ -18,7 +18,7 @@ const INTERVALS = [[15, "15 minutes"], [30, "30 minutes"], [60, "hour"], [180, "
 
 const nameOf = (feed) => feed.title || feed.url;
 const reason = (code) => ERRORS[code] ?? (code?.startsWith("http_") ? `The server answered with an error (${code.slice(5)}).` : "It failed.");
-const status = (feed) => !feed.enabled ? "paused" : feed.suspended ? "suspended" : feed.health;
+const status = (feed) => feed.health === "taken_down" ? "taken_down" : !feed.enabled ? "paused" : feed.suspended ? "suspended" : feed.health;
 const badge = (feed) => h("span", { class: `badge ${status(feed)}` }, NAMES[status(feed)] ?? status(feed));
 
 export async function sources({ me, reload }) {
@@ -85,6 +85,7 @@ function source(feed, manages, reload) {
   return h("li", { class: "card source" },
     h("div", { class: "line" }, h("h3", {}, nameOf(feed)), badge(feed)),
     !hook && feed.title && h("p", { class: "meta" }, feed.url),
+    status(feed) === "taken_down" && h("p", { class: "note" }, "We had to take this source down. Nothing arrives from it any more, and what it brought is gone."),
     feed.last_error && feed.enabled && !feed.suspended && h("p", { class: "note" }, reason(feed.last_error)),
     manages ? h("div", { class: "row" },
       !hook && h("label", {}, "Every ",
@@ -104,7 +105,7 @@ function source(feed, manages, reload) {
 
 export async function health() {
   const [feeds, model, overview] = await Promise.all([get("/api/feeds"), get("/api/model"), get("/api/overview")]);
-  const order = ["down", "degraded", "pending", "healthy", "suspended", "paused"];
+  const order = ["down", "degraded", "pending", "healthy", "suspended", "paused", "taken_down"];
   const sorted = feeds.toSorted((a, b) => order.indexOf(status(a)) - order.indexOf(status(b)));
   const count = (wanted) => feeds.filter((feed) => status(feed) === wanted).length;
   const figure = (value, label, kind) => h("div", { class: `figure ${value > 0 ? kind ?? "" : ""}` }, h("strong", {}, value), h("span", {}, label));

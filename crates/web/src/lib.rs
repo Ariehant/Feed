@@ -1,11 +1,13 @@
 //! The HTTP application.
 
 mod api;
+mod audit;
 mod billing;
-mod cookies;
+pub mod cookies;
 mod csrf;
-mod error;
-mod extract;
+pub mod error;
+mod export;
+pub mod extract;
 mod feeds;
 mod items;
 mod push;
@@ -28,6 +30,7 @@ use feed_billing::Shop;
 use feed_crypto::KeyRing;
 use feed_push::NtfyServer;
 use feed_search::Search;
+pub use site::missing;
 use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
 
@@ -72,6 +75,8 @@ pub struct AppState {
 pub fn api(state: Arc<AppState>) -> Router {
     Router::new()
         .nest("/api/auth", api::router(state.clone()))
+        .merge(audit::router(state.clone()))
+        .merge(export::router(state.clone()))
         .merge(feeds::router(state.clone()))
         .merge(items::router(state.clone()))
         .merge(billing::router(state.clone()))

@@ -148,11 +148,11 @@ main.wide { display: flex; flex-direction: column; background: var(--panel); }
 .source .row { gap: 0.4rem 1rem; font-size: 0.9rem; margin-top: 0.2rem; }
 .source h3 { font-weight: 600; }
 .badge { flex: none; font-size: 0.8rem; font-weight: 600; color: var(--muted); }
-.badge.healthy { color: var(--good); } .badge.degraded { color: var(--p2); } .badge.down { color: var(--p1); }
+.badge.healthy { color: var(--good); } .badge.degraded { color: var(--p2); } .badge.down, .badge.taken_down { color: var(--p1); }
 .offers { list-style: none; padding: 0; width: 100%; display: grid; gap: 0.6rem; }
 .secret { width: 100%; display: grid; grid-template-columns: 4.5rem 1fr auto; gap: 0.6rem; align-items: center; font-size: 0.9rem; }
-.figures { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.figure { background: var(--panel); padding: 0.8rem 1rem; display: grid; font-size: 0.87rem; color: var(--muted); }
+.figures { display: flex; flex-wrap: wrap; gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.figure { flex: 1 1 9rem; background: var(--panel); padding: 0.8rem 1rem; display: grid; font-size: 0.87rem; color: var(--muted); }
 .figure strong { font-size: 1.6rem; line-height: 1.2; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
 .figure.degraded strong { color: var(--p2); } .figure.down strong { color: var(--p1); }
 .scroll { overflow-x: auto; }
@@ -160,6 +160,9 @@ table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 th, td { text-align: left; vertical-align: top; padding: 0.5rem 0.9rem 0.5rem 0; border-bottom: 1px solid var(--line); overflow-wrap: normal; }
 tbody th { min-width: 9rem; overflow-wrap: anywhere; }
 th { font-weight: 600; } thead th { color: var(--muted); font-size: 0.82rem; }
+.filter { width: 17rem; max-width: 100%; }
+.log td:first-child { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
+.log th { font-weight: 500; } .log .details { font-weight: 400; font-size: 0.87rem; overflow-wrap: anywhere; }
 .usage { display: grid; grid-template-columns: 1fr auto; gap: 0.2rem 1rem; font-size: 0.92rem; }
 .usage meter { grid-column: 1 / -1; width: 100%; height: 0.6rem; }
 .qr { background: #fff; padding: 0.25rem; border-radius: 6px; } .qr svg { display: block; width: 13rem; height: 13rem; } .qr path { fill: #000; }
@@ -216,4 +219,5 @@ summary { cursor: pointer; }
   .actions .copy { order: -1; margin-right: auto; }
   .actions button { padding: 0.2rem 0.7rem; }
 }
+@media (max-width: 40rem) { .log td:first-child { white-space: normal; min-width: 6rem; } }
 @media (forced-colors: active) { .item::before, .segments button[aria-pressed=true] { forced-color-adjust: none; } }

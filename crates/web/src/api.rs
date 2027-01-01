@@ -146,19 +146,21 @@ async fn sign_up(
 
 async fn verify_email(
     State(state): AppStateRef,
+    ClientInfo(client): ClientInfo,
     Json(body): Json<TokenBody>,
 ) -> Result<StatusCode, ApiError> {
-    state.auth.verify_email(&body.token).await?;
+    state.auth.verify_email(&body.token, &client).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn accept_invitation(
     State(state): AppStateRef,
+    ClientInfo(client): ClientInfo,
     Json(body): Json<ResetBody>,
 ) -> Result<StatusCode, ApiError> {
     state
         .auth
-        .accept_invitation(&body.token, &body.password)
+        .accept_invitation(&body.token, &body.password, &client)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -215,11 +217,12 @@ async fn forgot_password(
 
 async fn reset_password(
     State(state): AppStateRef,
+    ClientInfo(client): ClientInfo,
     Json(body): Json<ResetBody>,
 ) -> Result<StatusCode, ApiError> {
     state
         .auth
-        .reset_password(&body.token, &body.password)
+        .reset_password(&body.token, &body.password, &client)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

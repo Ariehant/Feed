@@ -12,15 +12,17 @@ pub mod totp;
 use std::{net::IpAddr, sync::Arc};
 
 use feed_crypto::KeyRing;
-use feed_db::keystore::KeyError;
+use feed_db::{audit::Actor, keystore::KeyError};
 use feed_mail::MailError;
 use password::{BreachList, Hasher};
 use sqlx::PgPool;
 use url::Url;
+use uuid::Uuid;
 
 pub use mfa::TotpSetup;
 pub use session::{Role, Session, SessionInfo, SignedIn};
 pub use team::{Invitation, Member, Team};
+pub use throttle::ip_subject;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
@@ -64,6 +66,17 @@ internal!(sqlx::Error, KeyError, MailError, tokio::task::JoinError);
 pub struct Client {
     pub ip: IpAddr,
     pub user_agent: String,
+}
+
+impl Client {
+    /// For the audit log.
+    #[must_use]
+    pub fn acting_as(&self, user: Uuid) -> Actor {
+        Actor {
+            user: Some(user),
+            ip: Some(self.ip),
+        }
+    }
 }
 
 /// The authentication service.

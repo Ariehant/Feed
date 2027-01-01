@@ -10,8 +10,10 @@ use axum::{
     routing::get,
 };
 use feed_classify::settings::{self, ModelStatus, Policy};
+use feed_db::audit;
 use secrecy::SecretString;
 use serde::Deserialize;
+use serde_json::json;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use crate::{
@@ -60,7 +62,9 @@ async fn set_policy(
     Json(body): Json<NewPolicy>,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    settings::set_keywords(&mut tx, &body.keywords).await?;
+    if let Some(changed) = settings::set_keywords(&mut tx, &body.keywords).await? {
+        audit::record(&mut tx, "policy.changed", session.actor(), json!(changed)).await?;
+    }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -81,6 +85,12 @@ async fn set_model(
     let key = SecretString::from(body.api_key);
     let mut tx = begin(&state, session.tenant_id).await?;
     settings::set_model(&mut tx, &state.ring, &body.endpoint, &body.model, &key).await?;
+    let url = url::Url::parse(body.endpoint.trim()).ok();
+    let details = json!({
+        "host": url.as_ref().and_then(|url| url.host_str()),
+        "model": body.model.trim(),
+    });
+    audit::record(&mut tx, "model.key_set", session.actor(), details).await?;
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -90,7 +100,9 @@ async fn remove_model(
     Manager(session): Manager,
 ) -> Result<StatusCode, ApiError> {
     let mut tx = begin(&state, session.tenant_id).await?;
-    settings::remove_model(&mut tx).await?;
+    if settings::remove_model(&mut tx).await? {
+        audit::record(&mut tx, "model.key_removed", session.actor(), json!({})).await?;
+    }
     commit(tx).await?;
     Ok(StatusCode::NO_CONTENT)
 }

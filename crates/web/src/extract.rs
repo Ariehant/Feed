@@ -58,7 +58,10 @@ impl FromRequestParts<Arc<AppState>> for AnySession {
         let jar = CookieJar::from_headers(&parts.headers);
         let cookie = jar.get(cookies::SESSION).ok_or(ApiError::NotSignedIn)?;
         let session = state.auth.authenticate(cookie.value()).await?;
-        session.map(Self).ok_or(ApiError::NotSignedIn)
+        let mut session = session.ok_or(ApiError::NotSignedIn)?;
+        let Ok(ClientInfo(client)) = ClientInfo::from_request_parts(parts, state).await;
+        session.ip = Some(client.ip);
+        Ok(Self(session))
     }
 }
 
@@ -98,11 +101,11 @@ impl FromRequestParts<Arc<AppState>> for Account {
     }
 }
 
-/// Whoever orders and pays, which must be possible above all when a payment is
-/// overdue.
-pub struct Payer(pub Session);
+/// A user who decides for the tenant, whatever the plan and its payment. For what
+/// must be possible above all when a payment is overdue: to pay, or to leave.
+pub struct Owner(pub Session);
 
-impl FromRequestParts<Arc<AppState>> for Payer {
+impl FromRequestParts<Arc<AppState>> for Owner {
     type Rejection = ApiError;
 
     async fn from_request_parts(
@@ -139,7 +142,7 @@ impl FromRequestParts<Arc<AppState>> for Authenticated {
     }
 }
 
-/// A user who decides for the tenant: about sources, policies and people.
+/// An [`Owner`] with full access: for changes to sources, policies and people.
 pub struct Manager(pub Session);
 
 impl FromRequestParts<Arc<AppState>> for Manager {

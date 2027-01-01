@@ -2,8 +2,9 @@
 
 use data_encoding::{BASE32_NOPAD, BASE32_NOPAD_NOCASE};
 use feed_crypto::{Purpose, Token, hash_credential};
-use feed_db::{TenantTx, keystore};
+use feed_db::{TenantTx, audit, keystore};
 use serde::Serialize;
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
@@ -36,9 +37,10 @@ impl Auth {
         throttle::SECOND_FACTOR
             .attempt(&self.pool, &session.user_id.to_string())
             .await?;
-        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
-        self.check_second_factor(&mut tx, session, code).await?;
+        let (mut tx, method) = self.check_second_factor(session, code).await?;
         let token = session::rotate(&mut tx, session.id).await?;
+        let details = json!({ "method": method });
+        audit::record(&mut tx, "sign_in.completed", session.actor(), details).await?;
         tx.commit().await?;
         self.second_factor_accepted(session).await?;
         Ok(token)
@@ -101,7 +103,9 @@ impl Auth {
         let pending = pending.ok_or(AuthError::Conflict)?;
         let purpose = Purpose::Totp(session.user_id);
         let secret = keystore::open(&mut tx, &self.ring, purpose, &pending).await?;
-        let step = totp::matching_step(&secret, code.trim(), 0).ok_or(AuthError::Code)?;
+        let Some(step) = totp::matching_step(&secret, code.trim(), 0) else {
+            return Err(reject(tx, session).await?);
+        };
         sqlx::query(
             "UPDATE app.users
              SET totp_secret = totp_pending, totp_pending = NULL, totp_last_step = $1
@@ -128,10 +132,10 @@ impl Auth {
         }
         session::delete_sessions(&mut tx, session.user_id, Some(session.id)).await?;
         let token = session::rotate(&mut tx, session.id).await?;
+        let by = session.actor();
+        audit::record(&mut tx, "second_factor.enabled", by, json!({})).await?;
         tx.commit().await?;
         throttle::SECOND_FACTOR.clear(&self.pool, &subject).await?;
-        let (tenant, user) = (session.tenant_id, session.user_id);
-        tracing::info!(target: "audit", %tenant, %user, "second factor enabled");
         Ok((token, codes))
     }
 
@@ -151,8 +155,7 @@ impl Auth {
         throttle::SECOND_FACTOR
             .attempt(&self.pool, &session.user_id.to_string())
             .await?;
-        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
-        self.check_second_factor(&mut tx, session, code).await?;
+        let (mut tx, method) = self.check_second_factor(session, code).await?;
         sqlx::query("UPDATE app.users SET totp_secret = NULL, totp_pending = NULL WHERE id = $1")
             .bind(session.user_id)
             .execute(&mut *tx)
@@ -162,22 +165,50 @@ impl Auth {
             .execute(&mut *tx)
             .await?;
         let token = session::rotate(&mut tx, session.id).await?;
+        let details = json!({ "method": method });
+        audit::record(&mut tx, "second_factor.disabled", session.actor(), details).await?;
         tx.commit().await?;
         self.second_factor_accepted(session).await?;
-        let (tenant, user) = (session.tenant_id, session.user_id);
-        tracing::info!(target: "audit", %tenant, %user, "second factor disabled");
         Ok(token)
     }
 
-    /// Accepts a TOTP code or a recovery code, and uses it up. The caller has
-    /// already counted the attempt.
+    /// Checks a code from the app once more, of somebody who is signed in. The
+    /// returned transaction is for what this permits, and must be committed, or
+    /// the code could be used again. Then call
+    /// [`second_factor_accepted`](Self::second_factor_accepted).
+    ///
+    /// # Errors
+    /// [`AuthError::Code`], or [`AuthError::Throttled`].
+    pub async fn confirm_totp(&self, session: &Session, code: &str) -> Result<TenantTx, AuthError> {
+        throttle::SECOND_FACTOR
+            .attempt(&self.pool, &session.user_id.to_string())
+            .await?;
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        if !self.use_totp(&mut tx, session.user_id, code).await? {
+            return Err(reject(tx, session).await?);
+        }
+        Ok(tx)
+    }
+
+    /// Accepts a TOTP code or a recovery code, and uses it up in the returned
+    /// transaction. Also returns which it was. The caller has already counted the
+    /// attempt.
     async fn check_second_factor(
         &self,
-        tx: &mut TenantTx,
         session: &Session,
         code: &str,
-    ) -> Result<(), AuthError> {
-        let user = session.user_id;
+    ) -> Result<(TenantTx, &'static str), AuthError> {
+        let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
+        if self.use_totp(&mut tx, session.user_id, code).await? {
+            return Ok((tx, "app"));
+        }
+        if use_recovery_code(&mut tx, session.user_id, code).await? {
+            return Ok((tx, "recovery_code"));
+        }
+        Err(reject(tx, session).await?)
+    }
+
+    async fn use_totp(&self, tx: &mut TenantTx, user: Uuid, code: &str) -> Result<bool, AuthError> {
         // The row lock makes simultaneous uses of one code take turns.
         let (sealed, last_step): (Option<Vec<u8>>, i64) = sqlx::query_as(
             "SELECT totp_secret, totp_last_step FROM app.users WHERE id = $1 FOR NO KEY UPDATE",
@@ -187,29 +218,39 @@ impl Auth {
         .await?;
         let sealed = sealed.ok_or(AuthError::Conflict)?;
         let secret = keystore::open(tx, &self.ring, Purpose::Totp(user), &sealed).await?;
-        if let Some(step) = totp::matching_step(&secret, code.trim(), last_step) {
-            sqlx::query("UPDATE app.users SET totp_last_step = $1 WHERE id = $2")
-                .bind(step)
-                .bind(user)
-                .execute(&mut **tx)
-                .await?;
-            return Ok(());
-        }
-        if use_recovery_code(tx, user, code).await? {
-            let tenant = session.tenant_id;
-            tracing::info!(target: "audit", %tenant, %user, "recovery code used");
-            return Ok(());
-        }
-        let tenant = session.tenant_id;
-        tracing::info!(target: "audit", %tenant, %user, "second factor rejected");
-        Err(AuthError::Code)
+        let Some(step) = totp::matching_step(&secret, code.trim(), last_step) else {
+            return Ok(false);
+        };
+        sqlx::query("UPDATE app.users SET totp_last_step = $1 WHERE id = $2")
+            .bind(step)
+            .bind(user)
+            .execute(&mut **tx)
+            .await?;
+        Ok(true)
     }
 
-    async fn second_factor_accepted(&self, session: &Session) -> Result<(), AuthError> {
+    /// Forgets earlier wrong codes.
+    ///
+    /// # Errors
+    /// If the database is unavailable.
+    pub async fn second_factor_accepted(&self, session: &Session) -> Result<(), AuthError> {
         throttle::SECOND_FACTOR
             .clear(&self.pool, &session.user_id.to_string())
             .await
     }
+}
+
+/// Puts a wrong code on record. `tx` must not have changed anything yet.
+async fn reject(mut tx: TenantTx, session: &Session) -> Result<AuthError, AuthError> {
+    audit::record(
+        &mut tx,
+        "second_factor.rejected",
+        session.actor(),
+        json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(AuthError::Code)
 }
 
 async fn use_recovery_code(tx: &mut TenantTx, user: Uuid, code: &str) -> Result<bool, AuthError> {

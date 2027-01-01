@@ -4,9 +4,10 @@ use std::str::FromStr;
 
 use data_encoding::BASE64URL_NOPAD;
 use feed_crypto::{Token, hash_credential};
-use feed_db::TenantTx;
+use feed_db::{TenantTx, audit};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
 use url::Url;
 use uuid::Uuid;
 
@@ -180,12 +181,10 @@ impl Auth {
             return Err(AuthError::Token);
         }
         let profile = self.fetch_profile(provider, flow, code).await?;
-        let (mut tx, user) = self.account_for(provider.kind, &profile).await?;
-        let signed_in = session::start_session(&mut tx, user, client).await?;
-        let tenant = tx.tenant();
+        let (mut tx, user) = self.account_for(provider.kind, &profile, client).await?;
+        let method = provider.kind.as_str();
+        let signed_in = session::start_session(&mut tx, user, client, method).await?;
         tx.commit().await?;
-        let provider = provider.kind.as_str();
-        tracing::info!(target: "audit", %tenant, %user, provider, ip = %client.ip, "oauth sign-in");
         Ok(signed_in)
     }
 
@@ -193,6 +192,7 @@ impl Auth {
         &self,
         kind: ProviderKind,
         profile: &Profile,
+        client: &Client,
     ) -> Result<(TenantTx, Uuid), AuthError> {
         let known: Option<Uuid> = sqlx::query_scalar("SELECT app.tenant_for_oauth($1, $2)")
             .bind(kind.as_str())
@@ -216,9 +216,12 @@ impl Auth {
             .as_deref()
             .ok_or_else(|| AuthError::Provider("no verified email address".to_owned()))?;
         let email = normalise_email(email)?;
-        let (mut tx, user) = match self.tenant_for_email(&email).await? {
-            Some(tenant) => self.link_existing(tenant, &email).await?,
-            None => self.create_account(&email, true).await?,
+        let ((mut tx, user), action) = match self.tenant_for_email(&email).await? {
+            Some(tenant) => (
+                self.link_existing(tenant, &email).await?,
+                "account.provider_linked",
+            ),
+            None => (self.create_account(&email, true).await?, "account.created"),
         };
         sqlx::query(
             "INSERT INTO app.oauth_identities (provider, subject, tenant_id, user_id)
@@ -230,6 +233,8 @@ impl Auth {
         .bind(user)
         .execute(&mut *tx)
         .await?;
+        let details = json!({ "method": kind.as_str() });
+        audit::record(&mut tx, action, client.acting_as(user), details).await?;
         Ok((tx, user))
     }
 

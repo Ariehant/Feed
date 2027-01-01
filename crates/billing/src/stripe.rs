@@ -201,6 +201,11 @@ impl Stripe {
         self.get(&["customers", id], &[]).await
     }
 
+    /// Cancels the customer's subscriptions, too, at once.
+    pub async fn delete_customer(&self, id: &str) -> Result<Customer, StripeError> {
+        Self::send(self.request(Method::DELETE, &["customers", id])).await
+    }
+
     /// All that have not ended.
     pub async fn subscriptions(&self, customer: &str) -> Result<Vec<Subscription>, StripeError> {
         let query = [("customer", customer), ("limit", "100")];
@@ -290,6 +295,7 @@ mod tests {
         }
         let portal = stripe.open_portal(&customer.id, page).await.unwrap();
         assert!(portal.url.is_some());
+        assert!(stripe.delete_customer(&customer.id).await.unwrap().deleted);
 
         // That it does refuse, and that the reason is kept.
         let wrong = HashMap::from([("no_such_parameter", "1")]);

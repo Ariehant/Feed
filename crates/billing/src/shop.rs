@@ -225,6 +225,28 @@ impl Shop {
         address(self.stripe.open_portal(&customer, back.as_str()).await?)
     }
 
+    /// Deletes a customer with everything they subscribed to, without a refund.
+    /// Does nothing if that happened before.
+    ///
+    /// # Errors
+    /// If Stripe cannot be reached, or refuses.
+    pub async fn forget(&self, customer: &str) -> Result<(), BillingError> {
+        let known = match self.stripe.customer(customer).await {
+            Ok(found) => !found.deleted,
+            Err(StripeError::Refused {
+                status: reqwest::StatusCode::NOT_FOUND,
+                ..
+            }) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if known {
+            // So that nothing is ordered on a page that is still open.
+            self.stripe.close_checkouts(customer).await?;
+            self.stripe.delete_customer(customer).await?;
+        }
+        Ok(())
+    }
+
     /// Takes a message from Stripe. Returns whether it was one.
     ///
     /// # Errors

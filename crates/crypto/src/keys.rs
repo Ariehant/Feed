@@ -96,12 +96,12 @@ impl KeyRing {
         &self.0[0].0
     }
 
-    /// Creates version 1 of a tenant's DEK.
+    /// Creates a DEK for a tenant. Each new one has the next version.
     #[must_use]
-    pub fn generate_dek(&self, tenant: Uuid) -> (Dek, WrappedDek) {
+    pub fn generate_dek(&self, tenant: Uuid, version: i32) -> (Dek, WrappedDek) {
         let dek = Dek {
             tenant,
-            version: 1,
+            version,
             key: Key(Zeroizing::new(random_bytes())),
         };
         let wrapped = self.wrap(&dek);
@@ -198,6 +198,11 @@ const FORMAT: u8 = 1;
 const HEADER_LEN: usize = 5;
 
 impl Dek {
+    #[must_use]
+    pub fn version(&self) -> i32 {
+        self.version
+    }
+
     /// Layout: format byte, DEK version (big endian), nonce, ciphertext, tag.
     #[must_use]
     pub fn seal(&self, purpose: Purpose, plaintext: &[u8]) -> Vec<u8> {
@@ -250,7 +255,7 @@ mod tests {
     fn sealed_values_are_bound_to_tenant_and_purpose() {
         let ring = ring(&[("k1", 1)]);
         let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
-        let (dek, _) = ring.generate_dek(tenant);
+        let (dek, _) = ring.generate_dek(tenant, 1);
         let sealed = dek.seal(Purpose::Totp(user), b"secret");
 
         let opened = dek.open(Purpose::Totp(user), &sealed).unwrap();
@@ -260,7 +265,7 @@ mod tests {
 
         assert!(dek.open(Purpose::Totp(tenant), &sealed).is_err());
         assert!(dek.open(Purpose::Email, &sealed).is_err());
-        let (other, _) = ring.generate_dek(Uuid::new_v4());
+        let (other, _) = ring.generate_dek(Uuid::new_v4(), 1);
         assert!(other.open(Purpose::Totp(user), &sealed).is_err());
         assert!(matches!(
             dek.open(Purpose::Email, b""),
@@ -271,7 +276,7 @@ mod tests {
     #[test]
     fn kek_rotation_rewraps_without_touching_data() {
         let tenant = Uuid::new_v4();
-        let (dek, wrapped) = ring(&[("old", 1)]).generate_dek(tenant);
+        let (dek, wrapped) = ring(&[("old", 1)]).generate_dek(tenant, 1);
         let sealed = dek.seal(Purpose::Email, b"mail");
 
         let both = ring(&[("new", 2), ("old", 1)]);
@@ -293,7 +298,7 @@ mod tests {
     #[test]
     fn a_wrapped_dek_cannot_be_moved_to_another_tenant() {
         let ring = ring(&[("k1", 1)]);
-        let (_, wrapped) = ring.generate_dek(Uuid::new_v4());
+        let (_, wrapped) = ring.generate_dek(Uuid::new_v4(), 1);
         assert!(ring.unwrap(Uuid::new_v4(), &wrapped).is_err());
     }
 

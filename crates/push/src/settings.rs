@@ -201,17 +201,17 @@ async fn ensure_schedule(tx: &mut TenantTx) -> Result<(), PushError> {
     Ok(())
 }
 
-/// Forgets a channel's address. Does nothing if there is none.
+/// Forgets a channel's address. Returns whether there was one.
 ///
 /// # Errors
 /// If the database is unavailable.
-pub async fn remove(tx: &mut TenantTx, channel: Channel) -> Result<(), PushError> {
-    sqlx::query("DELETE FROM app.push_channels WHERE tenant_id = $1 AND kind = $2")
+pub async fn remove(tx: &mut TenantTx, channel: Channel) -> Result<bool, PushError> {
+    let removed = sqlx::query("DELETE FROM app.push_channels WHERE tenant_id = $1 AND kind = $2")
         .bind(tx.tenant())
         .bind(channel)
         .execute(&mut **tx)
         .await?;
-    Ok(())
+    Ok(removed.rows_affected() > 0)
 }
 
 /// Whether `user` gets notifications by email. Each member decides that for

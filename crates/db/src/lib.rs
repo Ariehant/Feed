@@ -1,6 +1,7 @@
 //! Postgres access: connection settings, pools and embedded migrations,
-//! tenant-scoped transactions and the key store.
+//! tenant-scoped transactions, the audit log and the key store.
 
+pub mod audit;
 pub mod keystore;
 mod tenant;
 

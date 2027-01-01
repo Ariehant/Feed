@@ -1,13 +1,19 @@
 //! Signing in, and what a session may do afterwards.
 
+use std::net::IpAddr;
+
 use feed_crypto::{Token, hash_credential};
-use feed_db::TenantTx;
+use feed_db::{
+    TenantTx,
+    audit::{self, Actor},
+};
 use secrecy::SecretString;
 use serde::Serialize;
+use serde_json::json;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Auth, AuthError, Client, normalise_email, throttle};
+use crate::{Auth, AuthError, Client, account::with_floor, normalise_email, throttle};
 
 /// A session ends this long after sign-in, however active it is.
 const LIFETIME: &str = "7 days";
@@ -41,9 +47,21 @@ pub struct Session {
     pub seated: bool,
     /// A payment is overdue: nothing may be changed but that.
     pub read_only: bool,
+    /// Where this request comes from. Whoever handles it has to fill it in.
+    #[sqlx(skip)]
+    pub ip: Option<IpAddr>,
 }
 
 impl Session {
+    /// For the audit log.
+    #[must_use]
+    pub fn actor(&self) -> Actor {
+        Actor {
+            user: Some(self.user_id),
+            ip: self.ip,
+        }
+    }
+
     /// Superadmins may do nothing but set up a second factor until they have one.
     #[must_use]
     pub fn must_enrol_totp(&self) -> bool {
@@ -109,7 +127,23 @@ impl Auth {
         let hash = account.as_ref().and_then(|(_, hash)| hash.as_deref());
         let matches = self.hasher.verify(password, hash).await?;
         let (Some(tenant), Some((user, _)), true) = (tenant, &account, matches) else {
-            tracing::info!(target: "audit", tenant = ?tenant, ip = %client.ip, "login failed");
+            // An account leaves a record. That takes time, which must not show.
+            with_floor(async {
+                let (Some(tenant), Some(_)) = (tenant, &account) else {
+                    tracing::info!(target: "audit", ip = %client.ip, "sign-in without an account");
+                    return Ok(());
+                };
+                let mut tx = TenantTx::begin(&self.pool, tenant).await?;
+                // Whoever this is has not shown to be the account's owner.
+                let by = Actor {
+                    user: None,
+                    ip: Some(client.ip),
+                };
+                let details = json!({ "email": email });
+                audit::record(&mut tx, "sign_in.failed", by, details).await?;
+                tx.commit().await
+            })
+            .await?;
             return Err(AuthError::Credentials);
         };
 
@@ -126,11 +160,10 @@ impl Auth {
         if unchanged.is_none() {
             return Err(AuthError::Credentials);
         }
-        let signed_in = start_session(&mut tx, *user, client).await?;
+        let signed_in = start_session(&mut tx, *user, client, "password").await?;
         tx.commit().await?;
         throttle::LOGIN_EMAIL.clear(&self.pool, &email).await?;
         throttle::LOGIN_IP.refund(&self.pool, &ip).await?;
-        tracing::info!(target: "audit", %tenant, %user, ip = %client.ip, "password accepted");
         Ok(signed_in)
     }
 
@@ -154,7 +187,8 @@ impl Auth {
                     t.status IN ('read_only', 'paused') AS read_only,
                     u.role <> 'member' OR app.seat_limit(t.plan) > (
                         SELECT count(*) FROM app.users o
-                        WHERE o.role <> 'member' OR (o.created_at, o.id) < (u.created_at, u.id)
+                        WHERE o.tenant_id = u.tenant_id
+                          AND (o.role <> 'member' OR (o.created_at, o.id) < (u.created_at, u.id))
                     ) AS seated
              FROM app.sessions s JOIN app.users u ON u.id = s.user_id
              JOIN app.tenants t ON t.id = s.tenant_id
@@ -184,6 +218,16 @@ impl Auth {
     /// [`AuthError::Throttled`] after too many.
     pub async fn count_order(&self, session: &Session) -> Result<(), AuthError> {
         throttle::ORDER_TENANT
+            .attempt(&self.pool, &session.tenant_id.to_string())
+            .await
+    }
+
+    /// Counts an export of everything.
+    ///
+    /// # Errors
+    /// [`AuthError::Throttled`] after too many.
+    pub async fn count_export(&self, session: &Session) -> Result<(), AuthError> {
+        throttle::EXPORT_TENANT
             .attempt(&self.pool, &session.tenant_id.to_string())
             .await
     }
@@ -220,6 +264,9 @@ impl Auth {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        if deleted == 1 {
+            audit::record(&mut tx, "account.session_ended", session.actor(), json!({})).await?;
+        }
         tx.commit().await?;
         Ok(deleted == 1)
     }
@@ -231,9 +278,9 @@ impl Auth {
     pub async fn revoke_all_sessions(&self, session: &Session) -> Result<(), AuthError> {
         let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
         delete_sessions(&mut tx, session.user_id, None).await?;
+        let by = session.actor();
+        audit::record(&mut tx, "account.all_sessions_ended", by, json!({})).await?;
         tx.commit().await?;
-        let (tenant, user) = (session.tenant_id, session.user_id);
-        tracing::info!(target: "audit", %tenant, %user, "all sessions revoked");
         Ok(())
     }
 
@@ -245,11 +292,12 @@ impl Auth {
     }
 }
 
-/// Creates a session for a user whose first factor was just accepted.
+/// Creates a session for a user whose first factor, `method`, was just accepted.
 pub(crate) async fn start_session(
     tx: &mut TenantTx,
     user: Uuid,
     client: &Client,
+    method: &str,
 ) -> Result<SignedIn, AuthError> {
     let token = Token::generate();
     let user_agent: String = client.user_agent.chars().take(MAX_USER_AGENT).collect();
@@ -270,6 +318,13 @@ pub(crate) async fn start_session(
     .bind(user)
     .fetch_one(&mut **tx)
     .await?;
+    let action = if awaiting_totp {
+        "sign_in.started"
+    } else {
+        "sign_in.completed"
+    };
+    let details = json!({ "method": method });
+    audit::record(tx, action, client.acting_as(user), details).await?;
     Ok(SignedIn {
         token,
         awaiting_totp,

@@ -2,6 +2,7 @@
 
 import { acceptInvitation, forgotPassword, login, resetPassword, secondFactor, signup, verifyEmail } from "./account.js";
 import { ApiError, api, get } from "./api.js";
+import { auditLog } from "./audit.js";
 import { button, h, number, replace, toast } from "./dom.js";
 import { notifications } from "./notify.js";
 import { health, sources } from "./sources.js";
@@ -32,12 +33,15 @@ const PRIVATE = {
   "/app/settings": ["Settings", settings],
   "/app/billing": ["Billing", billing],
   "/app/team": ["Team", team],
+  "/app/audit": ["Audit log", auditLog],
   "/app/sessions": ["Sessions", sessions],
   "/app/item": [null, oneItem],
   "/app/welcome": [null, welcome],
 };
 /** What is left for somebody whose workspace has no seat for them. */
 const PERSONAL = ["/app/settings", "/app/billing", "/app/sessions"];
+/** Not in the menu of those who cannot use it. */
+const OWNERS = ["/app/audit"];
 /** Where items are. */
 const SAMPLED = ["/app", "/app/digest", "/app/search", "/app/archive", "/app/item"];
 const OVERVIEW_EVERY = 30_000;
@@ -143,7 +147,7 @@ document.addEventListener("click", (event) => {
 function buildFrame() {
   const main = h("main", { tabindex: -1 });
   const notices = h("div", { class: "notices", role: "status" });
-  const links = Object.entries(PRIVATE).filter(([, [name]]) => name).map(([path, [name]]) => h("a", { href: path }, name));
+  const links = Object.entries(PRIVATE).filter(([path, [name]]) => name && (me.role !== "member" || !OWNERS.includes(path))).map(([path, [name]]) => h("a", { href: path }, name));
   const count = h("span", { class: "count" });
   links[0].append(count);
   const toggle = h("button", { type: "button", class: "menu", "aria-expanded": "false", "aria-controls": "nav" }, "Menu");

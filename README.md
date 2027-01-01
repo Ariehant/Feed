@@ -2,8 +2,8 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M6** (accounts, tenancy, encryption, fetch pool, classification, UI,
-billing, onboarding, push). People can sign up, pick starter packs or import their
+Status: **M7** (accounts, tenancy, encryption, fetch pool, classification, UI,
+billing, onboarding, push, operator's console, audit log). People can sign up, pick starter packs or import their
 feeds, work through what arrives, sorted into four priorities, alone or as a team,
 be notified of what is urgent, and order a bigger plan.
 
@@ -12,8 +12,8 @@ be notified of what is urgent, and order a bigger plan.
 | Path | Purpose |
 | --- | --- |
 | `crates/web` | HTTP application, and the pages in `assets/` that it serves |
-| `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends notifications and queued mail, deletes what expired |
-| `crates/admin` | Operator commands |
+| `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends notifications and queued mail, deletes what expired or nobody has any more |
+| `crates/admin` | The operator's console at `/admin`, and commands |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
@@ -57,8 +57,8 @@ classified until you [connect a model](#connecting-a-model).
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, search, the fetch pool, classification, billing and push, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI in a browser, key rotation, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the console, the audit log, search, the fetch pool, classification, billing and push, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI and the console in a browser, key rotation, a takedown, a changed audit log, secret leaks |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
 | `cargo test --release -p feed-ingest --lib budget -- --ignored` | Processing time per entry (budget 5 ms) |
@@ -136,10 +136,11 @@ Same rules as the auth API: session cookie, CSRF token, JSON.
 | `POST /api/webhooks` | `name`; returns a path and a key, shown only once |
 
 | `GET /api/packs` | the starter packs, and how many more sources fit |
-| `POST /api/packs` | `packs`, a list of ids; returns how many were `added`, `known` and `left_out` |
-| `POST /api/opml` | the file itself, up to 1 MiB and 5000 feeds; returns the same, and how many were `refused` |
+| `POST /api/packs` | `packs`, a list of ids; returns how many were `added`, `known`, `left_out` and `refused` |
+| `POST /api/opml` | the file itself, up to 1 MiB and 5000 feeds; returns the same |
 
-Members may only read these.
+Members may only read these. A source that was [taken down](#console) cannot be added,
+and its health is `taken_down`.
 
 The packs are plain lists in `crates/ingest/src/packs.rs`. If not all feeds fit into
 the plan, the first of each chosen pack come first. Tests use no network, so check
@@ -224,7 +225,8 @@ an account cannot join. Removing a member deletes their account.
 - A poll is saved in one transaction, after its originals are uploaded. If
   anything of ours fails, the feed is not blamed and is polled again.
 - Object storage holds each entry's original content (`raw/`, named by its BLAKE3
-  hash) and the response it came in (`warc/`). Objects are never changed.
+  hash) and the response it came in (`warc/`). Objects are
+  never changed, and go an hour after nothing in the database names them any more.
 - `items.body_clean` and titles are plain text and may contain `<`: escape them.
 
 ### What may be fetched
@@ -371,7 +373,7 @@ other, so a tenant can get a few items more than the limit.
 
 Paying ends this at once, and cancelling leads to Free. Billing and everybody's own
 account stay usable throughout. The extractor `Authenticated` refuses changes, so a
-new endpoint does so unless it asks for `Account` or `Payer` instead.
+new endpoint does so unless it asks for `Account` or `Owner` instead.
 
 ## Billing
 
@@ -393,7 +395,8 @@ up, with test keys first:
 2. Create two restricted keys. `secrets/stripe_key`, for the web process, needs to
    write Customers, Checkout Sessions and the customer portal, and to read
    Subscriptions, Prices and Products. `secrets/stripe_read_key`, for the worker,
-   needs to read Customers and Subscriptions.
+   needs to read Customers and Subscriptions. The console uses `stripe_key`, too, to
+   delete the customer of a tenant that is deleted.
 3. Add a webhook endpoint at `https://<host>/api/stripe/events` for the events
    `customer.subscription.*`, `invoice.paid`, `invoice.payment_failed` and
    `customer.deleted`. Its signing secret goes in `secrets/stripe_webhook_secret`.
@@ -412,8 +415,10 @@ up, with test keys first:
   are late, repeated or out of order. It also looks once a day, in case one is lost.
 - The web role cannot change a plan, a status or anything else about billing. The
   functions in `0006_billing.sql` do that, and only the worker may call them.
-- A plan that was set by hand stays until its tenant subscribes to something.
-- **Deleting a tenant does not cancel its subscription.** Cancel in Stripe first.
+- A plan that was set in the console stays, whatever is paid, until it is taken back
+  there. Meanwhile nothing can be ordered.
+- Deleting a tenant deletes its customer at Stripe, which ends the subscription at
+  once, without a refund.
 
 ## Encryption
 
@@ -425,8 +430,14 @@ DEK only wrapped by the master key (KEK), which comes from `secrets/kek`.
 `secrets/kek` holds one `id:base64` key per line; the first is active. To rotate:
 
 1. Add a new first line: `echo "2027:$(openssl rand -base64 32)"`.
-2. Restart web and worker, then run `docker compose run --rm admin rewrap-keys`.
-3. Remove the old line and restart again.
+2. Restart web, worker and console. Then re-wrap all DEKs on the console's page "Keys",
+   or with `docker compose run --rm admin rewrap-keys`.
+3. Once that page shows nothing under the old one, remove its line and restart again.
+
+Do this once a year, and at once if the KEK may have leaked. Then also replace the
+DEKs, since who has an old KEK and an old dump has these, too. "Replace the key" on a
+tenant's page makes a new DEK and seals everything again. The old one is kept for a
+week, for mail and documents that are still queued.
 
 **Back up the KEK apart from the database. Without it, sealed data is lost.**
 
@@ -453,7 +464,8 @@ Do not commit the sealed file, and do not keep the identity next to it.
 Locally it is a container with a volume. In production set the `FEED_S3_*`
 values from `.env.example` and put the secret key in
 `secrets/s3_secret_access_key`. The bucket must be private; the worker only needs
-to read and write objects in it.
+to read, write and delete objects in it. If it keeps old versions, have it delete them
+after a while, or what was deleted stays there.
 
 ## Tenant data
 
@@ -467,8 +479,58 @@ to read and write objects in it.
 - Row level security also applies to `feed_migrator`: a migration that rewrites
   tenant rows silently matches none, unless it adds a policy for itself first.
 
-To make a verified user superadmin:
-`docker compose run --rm admin grant-superadmin <email>`
+- `feed_superadmin` bypasses row level security. Only `crates/admin` connects with it,
+  and each of its queries must filter by tenant itself.
+
+### Export and deletion
+
+`GET /api/export` gives the owner one JSON file with everything in the workspace,
+except the texts of items, and secrets. It works in every state of payment, 10 times a
+day.
+
+A tenant is deleted in the console, by typing the address of its owner. One transaction
+ends the subscription and removes the accounts, settings and DEK. What is
+left, such as items and the audit log, is unreachable from then on, and the worker
+deletes it in steps, with the items, sources and stored originals that nobody else has.
+
+## Console
+
+`/admin` shows tenants and what they use, the health of all feeds, items that the model
+could not classify, all audit logs, and the state of the keys. There, tenants get plans
+and new keys and are deleted, and feeds are taken down: one that was ends for everybody,
+what it brought is deleted, and nobody can add its address again until it is restored.
+Another address of the same content is another feed.
+
+It is a process of its own, and getting in takes all of this:
+
+1. An address in `FEED_ADMIN_ALLOW`. For all others there is no such page, and if the
+   setting is empty that is everybody. The log says which address was refused. Docker
+   can hide the real one behind its own gateway; then every visitor looks the same, and
+   you must allow addresses in your firewall or a VPN instead of here. Check from
+   outside that the page is missing before you rely on it.
+2. A session of a superadmin with a second factor.
+   `docker compose run --rm admin grant-superadmin <email>` promotes a verified user, and
+   `revoke-superadmin` takes that back. Both end all of their sessions.
+3. A fresh code of the second factor, once an hour.
+
+Each address gets 120 requests a minute there.
+
+## Audit log
+
+`app.audit_log` has who did what, when and from where: sign-ins and failed ones, second
+factors, the team, plans, policies, sources, channels, keys and exports. Owners see their
+tenant's in the app and with `GET /api/audit?before=<seq>`. What happens in the console
+is in a log of the operator's own, and if it concerns a tenant, in theirs as well.
+
+- Each tenant's entries are numbered without a gap, and each holds a SHA-256 over itself
+  and the one before. No role can change or delete an entry, except that a tenant's log
+  goes with the tenant. The operator's log then keeps its last number and hash.
+- Whoever controls the whole database can still rewrite a chain from some entry on, or
+  cut off its end. To notice that, keep the newest hashes somewhere else. "Check all
+  entries" in the console, or `docker compose run --rm admin check-audit`, finds
+  everything else, and the command fails then, so that you can run it on a schedule.
+- Record an event with `feed_db::audit::record`, in the transaction that does what it
+  says. Never put a secret or a whole URL into the details: they stay.
 
 ## Database rules
 

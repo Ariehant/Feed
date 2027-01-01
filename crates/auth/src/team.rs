@@ -1,15 +1,16 @@
 //! Who belongs to a tenant.
 
 use feed_crypto::{Token, hash_credential};
-use feed_db::TenantTx;
+use feed_db::{TenantTx, audit};
 use feed_mail::Email;
 use secrecy::SecretString;
 use serde::Serialize;
+use serde_json::json;
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::{Auth, AuthError, Role, Session, normalise_email, password, throttle};
+use crate::{Auth, AuthError, Client, Role, Session, normalise_email, password, throttle};
 
 #[derive(Debug, Serialize)]
 pub struct Team {
@@ -116,7 +117,7 @@ impl Auth {
         .execute(&mut *tx)
         .await?;
         let mail = Email {
-            to: email,
+            to: email.clone(),
             subject: "You are invited to Feed".to_owned(),
             body: format!(
                 "{} invites you to join their team on Feed, where security news is \
@@ -127,9 +128,9 @@ impl Auth {
             ),
         };
         feed_mail::enqueue(&mut tx, &self.ring, &mail).await?;
+        let details = json!({ "email": email });
+        audit::record(&mut tx, "team.invited", session.actor(), details).await?;
         tx.commit().await?;
-        let (tenant, user) = (session.tenant_id, session.user_id);
-        tracing::info!(target: "audit", %tenant, %user, "member invited");
         Ok(())
     }
 
@@ -143,6 +144,7 @@ impl Auth {
         &self,
         token: &str,
         password: &SecretString,
+        client: &Client,
     ) -> Result<(), AuthError> {
         let hash = hash_credential(token);
         // Hashing is expensive, so it is not done for callers without a link.
@@ -154,15 +156,17 @@ impl Auth {
         password::check_policy(&self.http, &self.breaches, password).await?;
         let password = self.hasher.hash(password).await?;
         let user = Uuid::new_v4();
+        let mut tx = TenantTx::begin(&self.pool, tenant).await?;
         let outcome: String = sqlx::query_scalar("SELECT app.accept_invitation($1, $2, $3)")
             .bind(hash)
             .bind(user)
             .bind(password)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await?;
         match outcome.as_str() {
             "joined" => {
-                tracing::info!(target: "audit", %tenant, %user, "member joined");
+                audit::record(&mut tx, "team.joined", client.acting_as(user), json!({})).await?;
+                tx.commit().await?;
                 Ok(())
             }
             "taken" => Err(AuthError::Conflict),
@@ -180,7 +184,8 @@ impl Auth {
         session: &Session,
         id: Uuid,
     ) -> Result<bool, AuthError> {
-        self.manage(session, "DELETE FROM app.invitations WHERE id = $1", id)
+        let sql = "DELETE FROM app.invitations WHERE id = $1 RETURNING email";
+        self.manage(session, sql, id, "team.invitation_withdrawn")
             .await
     }
 
@@ -190,13 +195,8 @@ impl Auth {
     /// # Errors
     /// [`AuthError::Forbidden`] for members.
     pub async fn remove_member(&self, session: &Session, id: Uuid) -> Result<bool, AuthError> {
-        let sql = "DELETE FROM app.users WHERE id = $1 AND role = 'member'";
-        let removed = self.manage(session, sql, id).await?;
-        if removed {
-            let (tenant, user) = (session.tenant_id, session.user_id);
-            tracing::info!(target: "audit", %tenant, %user, member = %id, "member removed");
-        }
-        Ok(removed)
+        let sql = "DELETE FROM app.users WHERE id = $1 AND role = 'member' RETURNING email";
+        self.manage(session, sql, id, "team.removed").await
     }
 
     async fn manage(
@@ -204,14 +204,22 @@ impl Auth {
         session: &Session,
         sql: &'static str,
         id: Uuid,
+        action: &'static str,
     ) -> Result<bool, AuthError> {
         if !session.manages() {
             return Err(AuthError::Forbidden);
         }
         let mut tx = TenantTx::begin(&self.pool, session.tenant_id).await?;
-        let done = sqlx::query(sql).bind(id).execute(&mut *tx).await?;
+        let email: Option<String> = sqlx::query_scalar(sql)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if let Some(email) = &email {
+            let details = json!({ "email": email });
+            audit::record(&mut tx, action, session.actor(), details).await?;
+        }
         tx.commit().await?;
-        Ok(done.rows_affected() == 1)
+        Ok(email.is_some())
     }
 }
 

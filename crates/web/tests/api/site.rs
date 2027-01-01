@@ -71,7 +71,7 @@ async fn the_plan_shows_what_is_used() {
     assert_eq!(
         plan,
         json!({
-            "name": "free", "status": "active", "items_kept_until": null,
+            "name": "free", "fixed": false, "status": "active", "items_kept_until": null,
             "limits": { "sources": 3, "items_per_day": 50, "retention_days": 30, "seats": 1,
                         "own_model": false, "push": ["ntfy"] },
             "usage": { "sources": 1, "sources_suspended": 0, "items_today": 0,

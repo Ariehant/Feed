@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use feed_db::audit::Actor;
 use feed_db::{TenantTx, keystore};
 use feed_fetch::Fetcher;
 use feed_ingest::{
@@ -122,6 +123,8 @@ impl World {
             "DELETE FROM app.feeds WHERE url <> 'sample:'",
             "DELETE FROM app.items WHERE title NOT LIKE 'Sample:%'",
             "DELETE FROM app.item_usage",
+            "DELETE FROM app.loose_items",
+            "DELETE FROM app.object_trash",
             "DELETE FROM pgmq.q_fanout",
             "DELETE FROM pgmq.q_webhook",
         ] {
@@ -192,6 +195,31 @@ impl World {
             for claim in claims {
                 self.ingest.poll(claim).await;
             }
+        }
+    }
+}
+
+/// What a sender puts in the signature header.
+fn sign(key: &str, body: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    let tag = mac.finalize().into_bytes();
+    format!("sha256={}", data_encoding::HEXLOWER.encode(&tag))
+}
+
+/// Runs until nothing is left to delete, an hour after everything that happened.
+async fn collect(world: &World) {
+    let worker = pool("feed_worker").await;
+    loop {
+        execute("UPDATE app.object_trash SET at = at - interval '2 hours'").await;
+        let rows: i32 = sqlx::query_scalar("SELECT app.collect_garbage(2)")
+            .fetch_one(&worker)
+            .await
+            .unwrap();
+        let more = world.ingest.delete_objects().await.unwrap();
+        if rows == 0 && !more && count("app.object_trash").await == 0 {
+            break;
         }
     }
 }
@@ -685,7 +713,6 @@ async fn a_document_of_countless_tiny_entries_is_refused() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
 async fn pushed_documents_need_a_signature_and_are_sealed_in_the_queue() {
-    use hmac::{Hmac, KeyInit, Mac};
     let world = World::new().await;
     let (tenant, other) = (world.tenant().await, world.tenant().await);
     let mut tx = tenant.begin().await;
@@ -694,12 +721,6 @@ async fn pushed_documents_need_a_signature_and_are_sealed_in_the_queue() {
         .unwrap();
     tx.commit().await.unwrap();
     let body = rss(&[("1", "https://ci.test/1", "pushed-content")]);
-    let sign = |key: &str, body: &str| {
-        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(key.as_bytes()).unwrap();
-        mac.update(body.as_bytes());
-        let tag = mac.finalize().into_bytes();
-        format!("sha256={}", data_encoding::HEXLOWER.encode(&tag))
-    };
     let good = sign(secret.as_str(), &body);
     let push = async |feed, signature: &str, body: &str| {
         webhook::accept(&world.web, &key_ring(), feed, signature, body.as_bytes())
@@ -816,12 +837,7 @@ async fn nothing_arrives_from_suspended_sources() {
     assert_eq!((late.delivered().await, paying.delivered().await), (1, 2));
 
     let body = rss(&[("1", "https://ci.test/1", "x")]);
-    let mut mac =
-        <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_str().as_bytes())
-            .unwrap();
-    hmac::Mac::update(&mut mac, body.as_bytes());
-    let tag = hmac::Mac::finalize(mac).into_bytes();
-    let tag = format!("sha256={}", data_encoding::HEXLOWER.encode(&tag));
+    let tag = sign(secret.as_str(), &body);
     let push = async || webhook::accept(&world.web, &key_ring(), hook, &tag, body.as_bytes()).await;
     assert!(matches!(push().await, Err(IngestError::Suspended)));
     late.change("status", "active").await;
@@ -895,4 +911,158 @@ async fn the_loops_do_all_this_unattended_and_stop_when_told() {
             .unwrap();
     }
     assert_eq!(count("app.feeds WHERE lease IS NOT NULL").await, 0);
+}
+
+/// Calls a function that only an operator may use.
+async fn operate(sql: &'static str, id: Uuid) -> bool {
+    sqlx::query_scalar(sql)
+        .bind(id)
+        .fetch_one(&mut connect("feed_superadmin").await)
+        .await
+        .unwrap()
+}
+
+/// The names of all objects that rows point to.
+async fn named_objects() -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT body_raw_key FROM app.items WHERE body_raw_key IS NOT NULL
+         UNION SELECT warc_key FROM app.feed_items WHERE warc_key IS NOT NULL",
+    )
+    .fetch_all(&mut connect("postgres").await)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn what_a_feed_brought_goes_with_it_when_it_is_taken_down() {
+    let world = World::new().await;
+    world.publish(
+        "bad.test/feed",
+        rss(&[
+            ("1", "/a", "bad <b>a</b>"),
+            ("2", "/b", "bad b"),
+            ("3", "/c", "bad c"),
+        ]),
+    );
+    world.publish(
+        "good.test/feed",
+        rss(&[("1", "http://good.test/1", "good <b>one</b>")]),
+    );
+    let (a, b) = (world.tenant().await, world.tenant().await);
+    let bad = a.subscribe("http://bad.test/feed").await;
+    b.subscribe("http://bad.test/feed").await;
+    b.subscribe("http://good.test/feed").await;
+    world.poll_due().await;
+    assert_eq!((a.delivered().await, b.delivered().await), (3, 4));
+    let before = named_objects().await;
+
+    assert!(operate("SELECT app.take_down($1, 'unlawful')", bad).await);
+    assert!(!operate("SELECT app.take_down($1, 'again')", bad).await);
+    collect(&world).await;
+    assert_eq!((a.delivered().await, b.delivered().await), (0, 1));
+    assert_eq!((count(ITEMS).await, count(ENTRIES).await), (1, 1));
+    assert_eq!(a.feed().await.health, "taken_down");
+    let after = named_objects().await;
+    assert_eq!((before.len(), after.len()), (6, 2));
+    for key in &before {
+        assert_eq!(
+            world.store.get(key).await.is_ok(),
+            after.contains(key),
+            "{key}"
+        );
+    }
+
+    // It is fetched no more, and nobody gets it back by adding it again.
+    let requests = world.requests();
+    execute("UPDATE app.feeds SET next_fetch_at = now() WHERE taken_down_at IS NULL").await;
+    world.poll_due().await;
+    assert_eq!(world.requests(), requests + 1);
+    let c = world.tenant().await;
+    let mut tx = c.begin().await;
+    let refused = subscriptions::add(&mut tx, "http://bad.test/feed", false).await;
+    assert!(matches!(
+        refused,
+        Err(subscriptions::SubscriptionError::TakenDown)
+    ));
+    drop(tx);
+    let wanted =
+        ["http://bad.test/feed", "http://good.test/feed"].map(|url| subscriptions::Wanted {
+            source: feed_ingest::adapter::Source::parse(url).unwrap(),
+            title: None,
+            poll_minutes: None,
+        });
+    let added = subscriptions::add_all(&c.web, c.id, &wanted, Actor::default(), &["x"])
+        .await
+        .unwrap();
+    assert_eq!((added.added, added.refused), (1, 1));
+
+    // Restored, it starts over, even though the document is the same.
+    assert!(operate("SELECT app.restore_feed($1)", bad).await);
+    world.poll_due().await;
+    assert_eq!((a.delivered().await, b.delivered().await), (3, 4));
+    for key in named_objects().await {
+        assert!(world.store.get(&key).await.is_ok(), "{key}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn a_deleted_tenant_leaves_nothing_but_what_others_have() {
+    let world = World::new().await;
+    world.publish("shared.test/feed", rss(&[("1", "/a", "shared <b>a</b>")]));
+    world.publish("own.test/feed", rss(&[("1", "/b", "own <b>b</b>")]));
+    let (gone, stays) = (world.tenant().await, world.tenant().await);
+    gone.subscribe("http://shared.test/feed").await;
+    gone.subscribe("http://own.test/feed").await;
+    stays.subscribe("http://shared.test/feed").await;
+    world.poll_due().await;
+    let mut tx = gone.begin().await;
+    let (hook, secret) = subscriptions::add_webhook(&mut tx, &key_ring(), "Mine")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let body = rss(&[("1", "http://secret.test/1", "a <b>secret</b>")]);
+    let signed = sign(secret.as_str(), &body);
+    let accept =
+        async || webhook::accept(&world.web, &key_ring(), hook, &signed, body.as_bytes()).await;
+    assert!(accept().await.unwrap());
+    assert!(world.ingest.run_webhook_once().await.unwrap());
+    // And one that is still on its way.
+    assert!(accept().await.unwrap());
+    let before = named_objects().await;
+    assert_eq!((count(ITEMS).await, before.len()), (3, 5));
+
+    assert!(operate("SELECT app.delete_tenant($1, NULL)", gone.id).await);
+    assert!(!accept().await.unwrap());
+    assert!(
+        world.ingest.run_webhook_once().await.unwrap(),
+        "dropped, as nothing can open it"
+    );
+    // A feed that nobody has stays for a day, in case somebody adds it again.
+    execute("UPDATE app.feeds SET created_at = now() - interval '2 days' WHERE url <> 'sample:'")
+        .await;
+    collect(&world).await;
+    sqlx::query("SELECT app.purge_expired()")
+        .execute(&pool("feed_worker").await)
+        .await
+        .unwrap();
+    collect(&world).await;
+
+    assert_eq!(
+        count(&format!("app.tenants WHERE id = '{}'", gone.id)).await,
+        0
+    );
+    assert_eq!((stays.delivered().await, count(ITEMS).await), (1, 1));
+    assert_eq!(count("app.feeds WHERE url <> 'sample:'").await, 1);
+    let after = named_objects().await;
+    assert_eq!(after.len(), 2);
+    for key in &before {
+        assert_eq!(
+            world.store.get(key).await.is_ok(),
+            after.contains(key),
+            "{key}"
+        );
+    }
+    assert_eq!(count("app.items WHERE title LIKE 'Sample:%'").await, 4);
 }
