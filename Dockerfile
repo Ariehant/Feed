@@ -1,5 +1,5 @@
 # Not the slim variant: libsodium's build needs make.
-FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
+FROM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS build
 WORKDIR /src
 # The image already ships the toolchain named in rust-toolchain.toml; this stops
 # rustup from downloading the lint components listed there.
