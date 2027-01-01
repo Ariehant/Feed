@@ -179,7 +179,7 @@ services:
     secrets: [search_master_key]
     networks: [search_web, search_worker]
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:7700/health"]
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/7700 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q available <&3"]
       interval: 5s
       timeout: 3s
       retries: 10

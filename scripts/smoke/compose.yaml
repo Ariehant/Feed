@@ -3,7 +3,7 @@
 # range, on a network that leads nowhere, and an ordinary private one.
 services:
   feeds:
-    build: deploy/caddy
+    build: scripts/smoke
     command: ["caddy", "file-server", "--root", "/srv", "--listen", ":80", "--access-log"]
     read_only: true
     cap_drop: [ALL]
@@ -14,7 +14,7 @@ services:
       storage: { aliases: [inside.example.com] }
   # Gives every item the same answer.
   model:
-    build: deploy/caddy
+    build: scripts/smoke
     command: ["caddy", "run", "--config", "/srv/model.caddyfile"]
     read_only: true
     cap_drop: [ALL]
@@ -22,7 +22,7 @@ services:
     volumes: ["./scripts/smoke:/srv:ro"]
     networks: [storage]
   stripe:
-    build: deploy/caddy
+    build: scripts/smoke
     command: ["caddy", "run", "--config", "/srv/stripe.caddyfile"]
     environment:
       FEED_PUBLIC_URL: ${FEED_PUBLIC_URL}

@@ -101,7 +101,7 @@ chmod 0444 "$FEED_SECRETS_DIR"/ntfy_*
 compose up --detach --wait web worker console search caddy mail objects feeds model stripe ntfy
 
 for _ in {1..20}; do
-    compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt >"$work/ca.crt" 2>/dev/null && break
+    compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$work/ca.crt" >/dev/null 2>&1 && break
     sleep 1
 done
 wait_for_status 200
@@ -256,7 +256,7 @@ pass "no secrets in the database"
 # From one container to another, as somebody who took over the first would go.
 # reaches <service> <host> <port>
 reaches() {
-    docker run --rm --network "container:$(compose ps --quiet "$1")" --entrypoint nc feed-smoke-caddy \
+    docker run --rm --network "container:$(compose ps --quiet "$1")" --entrypoint nc feed-smoke-feeds \
         -z -w 2 "$2" "$3" >/dev/null 2>&1
 }
 for path in "web pgbouncer 6432" "worker pgbouncer 6432" "console postgres 5432"; do
