@@ -359,7 +359,7 @@ async fn seal_everywhere(
 }
 
 /// Every column that holds something sealed, or a new one would become unreadable
-/// a week after a rotation.
+/// 16 days after a rotation.
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
 async fn a_new_key_replaces_the_old_one_everywhere() {
@@ -423,12 +423,12 @@ async fn a_new_key_replaces_the_old_one_everywhere() {
     let opened = keystore::open(&mut tx, &ring, Purpose::Totp(user), &secret).await;
     assert_eq!(opened.unwrap().as_slice(), b"secret");
 
-    // A message queued before still opens, for a week.
+    // A message queued before still opens, for a while.
     let queued = sealed.last().unwrap();
     let opened = keystore::open(&mut tx, &ring, Purpose::Email, queued).await;
     assert_eq!(opened.unwrap().as_slice(), b"secret");
     drop(tx);
-    for (age, left) in [("6 days", 2), ("8 days", 1)] {
+    for (age, left) in [("15 days", 2), ("17 days", 1)] {
         sqlx::query(
             "UPDATE keystore.tenant_keys SET retired_at = now() - $2::interval
              WHERE tenant_id = $1 AND retired_at IS NOT NULL",

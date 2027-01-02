@@ -11,7 +11,6 @@ pub mod packs;
 mod poll;
 mod queue;
 mod save;
-mod store;
 pub mod subscriptions;
 mod text;
 mod warc;
@@ -27,8 +26,8 @@ use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
 
+pub use feed_store::{Store, StoreError};
 pub use queue::Queue;
-pub use store::{Store, StoreError};
 pub use text::tidy;
 
 /// Something of ours failed, as opposed to a feed. Worth trying again.

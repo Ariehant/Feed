@@ -11,6 +11,8 @@ export FEED_CRAWLER_CONTACT_URL=https://example.com/crawler
 export FEED_MODEL_ENDPOINT=http://model:8000/v1 FEED_MODEL_NAME=smoke-model FEED_MODEL_CONTEXT_TOKENS=8192
 export FEED_NTFY_URL=http://ntfy:8080
 export FEED_ADMIN_ALLOW=
+for name in NAME ADDRESS EMAIL COUNTRY HOSTING STORAGE BACKUPS MODEL MAIL; do export "FEED_LEGAL_$name=Smoke"; done
+export FEED_SECURITY_CONTACT=mailto:security@example.com
 export FEED_STRIPE_PRODUCT_PRO=prod_pro FEED_STRIPE_PRODUCT_TEAM=prod_team
 files=(-f compose.yaml -f compose.override.yaml -f scripts/smoke/compose.yaml ${FEED_COMPOSE_EXTRA:+-f "$FEED_COMPOSE_EXTRA"})
 work=$(mktemp -d)
@@ -85,7 +87,7 @@ done
 printf 'tk_%s' "$(openssl rand -hex 16 | cut -c 1-29)" >"$FEED_SECRETS_DIR/ntfy_token"
 : >"$FEED_SECRETS_DIR/ntfy_config"
 down
-compose --profile admin build
+compose --profile admin --profile restore build
 # Its password is thrown away. Only the token is used.
 hash=$(openssl rand -hex 16 | compose run --rm --no-deps --no-TTY feeds caddy hash-password 2>/dev/null)
 cat >"$FEED_SECRETS_DIR/ntfy_config" <<EOF
@@ -98,7 +100,7 @@ auth-access: ["feed:feed-*:write-only"]
 auth-tokens: ["feed:$(<"$FEED_SECRETS_DIR/ntfy_token")"]
 EOF
 chmod 0444 "$FEED_SECRETS_DIR"/ntfy_*
-compose up --detach --wait web worker console search caddy mail objects feeds model stripe ntfy
+compose up --detach --wait web worker console search caddy mail objects feeds model stripe ntfy backup
 
 for _ in {1..20}; do
     compose cp caddy:/data/caddy/pki/authorities/local/root.crt "$work/ca.crt" >/dev/null 2>&1 && break
@@ -111,6 +113,9 @@ for path in /admin /admin/admin.js /admin/api/state; do
     [[ $(status "$base$path") == 404 ]] || fail "$path is not hidden"
 done
 pass "nobody sees the console until an address is allowed"
+
+NO_PROXY='*' CURL_CA_BUNDLE=$work/ca.crt scripts/check-launch.sh "$base" >"$work/launch" || fail "$(<"$work/launch")"
+pass "the check before a launch finds nothing"
 
 headers=$(curl --noproxy '*' --silent --head --cacert "$work/ca.crt" "$base/missing" | tr -d '\r')
 for expected in \
@@ -259,7 +264,7 @@ reaches() {
     docker run --rm --network "container:$(compose ps --quiet "$1")" --entrypoint nc feed-smoke-feeds \
         -z -w 2 "$2" "$3" >/dev/null 2>&1
 }
-for path in "web pgbouncer 6432" "worker pgbouncer 6432" "console postgres 5432"; do
+for path in "web pgbouncer 6432" "worker pgbouncer 6432" "console postgres 5432" "backup postgres 5432"; do
     read -r from to port <<<"$path"
     reaches "$from" "$to" "$port" || fail "$from does not reach $to:$port"
 done
@@ -288,6 +293,8 @@ new_key="new:$(openssl rand -base64 32)"
 old_key=$(<"$FEED_SECRETS_DIR/kek")
 printf '%s\n%s\n' "$new_key" "$old_key" >"$FEED_SECRETS_DIR/kek"
 compose run --rm admin rewrap-keys >"$work/rewrap" 2>&1 || fail "$(<"$work/rewrap")"
+# The service does this by itself once it has the new key.
+compose run --rm backup list >"$work/list" 2>&1 || fail "$(<"$work/list")"
 printf '%s\n' "$new_key" >"$FEED_SECRETS_DIR/kek"
 # Docker's own addresses, one of which the proxy sees.
 export FEED_ADMIN_ALLOW=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
@@ -361,9 +368,32 @@ compose start pgbouncer 2>/dev/null
 wait_for_status 200
 pass "/healthz follows database availability"
 
-compose stop web worker console 2>/dev/null
-for service in web worker console; do
+# A disaster: the database, the index and the originals are gone. What is left is the
+# bucket with the backups, and the KEK.
+compose exec -T backup /feed-backup now >"$work/backup" 2>&1 || fail "$(<"$work/backup")"
+if compose exec -T objects grep -rqaF -e "$email" -e "Pushed item" -e PGDMP /data/backup; then
+    fail "the backup is not encrypted"
+fi
+tables="SELECT count(*) FROM app.tenant_items UNION ALL SELECT count(*) FROM app.audit_log UNION ALL SELECT count(*) FROM app.items"
+sql "$tables" >"$work/before"
+originals >"$work/originals"
+compose stop web worker console backup 2>/dev/null
+for service in web worker console backup; do
     code=$(docker inspect --format '{{.State.ExitCode}}' "$(compose ps --all --quiet "$service")")
     [[ $code == 0 ]] || fail "$service exited with $code on SIGTERM"
 done
 pass "services stop cleanly"
+
+compose rm --stop --force postgres pgbouncer search backup web worker console >/dev/null 2>&1
+docker volume rm feed-smoke_postgres-data feed-smoke_search-data feed-smoke_backup-scratch >/dev/null
+compose exec -T objects sh -c 'rm -rf /data/feed/*'
+compose run --rm restore >"$work/restore" 2>&1 || fail "$(<"$work/restore")"
+sql "$tables" | diff "$work/before" - || fail "not everything was restored"
+originals | diff "$work/originals" - || fail "not all originals were restored"
+compose up --detach --wait web worker console search backup caddy
+wait_for_status 200
+if api GET /me >/dev/null 2>&1; then fail "a session outlived the disaster"; fi
+login "$password" >/dev/null
+api POST /login/totp "{\"code\": \"$(totp "$totp_secret")\"}" >/dev/null || fail "the second factor did not survive"
+wait_for "search does not find a restored item" "/api/search?q=pushed%20item" 'any(.[]; .title == "Pushed item")'
+pass "after the loss of database and originals, the KEK and the backups bring everything back"

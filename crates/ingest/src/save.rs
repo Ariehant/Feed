@@ -14,7 +14,7 @@ use crate::{
     adapter::{Document, Entry},
     item::Item,
     queue::{self, Queue, Received},
-    store, warc,
+    warc,
 };
 
 /// How many entries of a feed's first document are kept. The rest is only
@@ -139,14 +139,14 @@ impl Ingest {
         let keys = batch
             .entries
             .iter()
-            .filter_map(|saved| saved.item.raw_hash.as_ref().map(store::raw_key))
+            .filter_map(|saved| saved.item.raw_hash.as_ref().map(feed_store::raw_key))
             .collect();
         self.expect_objects(keys, None).await?;
         let mut uploads = Vec::new();
         for Saved { item, .. } in &mut batch.entries {
             let raw = Bytes::from(std::mem::take(&mut item.raw));
             if let Some(hash) = &item.raw_hash {
-                let (store, key) = (self.store.clone(), store::raw_key(hash));
+                let (store, key) = (self.store.clone(), feed_store::raw_key(hash));
                 uploads.push(async move { store.put(&key, raw).await });
             }
         }
@@ -300,7 +300,7 @@ async fn insert_items(
     .bind(column(items, |item| item.canonical_url.as_deref()))
     .bind(column(items, |item| item.title.as_str()))
     .bind(column(items, |item| item.body.as_str()))
-    .bind(column(items, |item| item.raw_hash.as_ref().map(store::raw_key)))
+    .bind(column(items, |item| item.raw_hash.as_ref().map(feed_store::raw_key)))
     .bind(column(items, |item| item.published_at))
     .bind(column(items, |item| {
         item.fingerprint.map(|print| print.simhash.cast_signed())

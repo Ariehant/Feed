@@ -17,7 +17,7 @@ put() {
     mv -f "$new" "$dir/$1"
 }
 
-roles=(postgres migrator web worker superadmin pgbouncer)
+roles=(postgres migrator web worker superadmin backup pgbouncer)
 declare -A passwords
 sql="BEGIN;"
 for role in "${roles[@]}"; do
@@ -32,5 +32,5 @@ for role in "${roles[@]}"; do
 done
 printf '"feed_pgbouncer" "%s"\n' "${passwords[pgbouncer]}" | put pgbouncer_userlist
 docker compose exec -T postgres psql --quiet --username postgres --set ON_ERROR_STOP=1 <<<"$sql COMMIT;"
-docker compose up --detach --wait --force-recreate --no-deps pgbouncer web worker console
+docker compose up --detach --wait --force-recreate --no-deps pgbouncer web worker console backup
 echo "every database password is new"

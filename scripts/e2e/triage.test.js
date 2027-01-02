@@ -209,7 +209,7 @@ describe("triage", () => {
   test("on a phone, the item covers the list and there is a way back", async () => {
     await page.setViewportSize({ width: 360, height: 700 });
     try {
-      for (const path of ["/app", "/app/digest", "/app/search", "/app/sources", "/app/health", "/app/policies", "/app/settings", "/app/billing", "/app/team", "/app/sessions", "/", "/pricing", "/docs"]) {
+      for (const path of ["/app", "/app/digest", "/app/search", "/app/sources", "/app/health", "/app/policies", "/app/settings", "/app/billing", "/app/team", "/app/sessions", "/", "/pricing", "/docs", "/terms", "/privacy", "/dpa", "/security"]) {
         await page.goto(path);
         await page.waitForLoadState("networkidle");
         const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);

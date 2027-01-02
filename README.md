@@ -2,10 +2,13 @@
 
 Multi-tenant feed triage for security researchers.
 
-Status: **M8** (accounts, tenancy, encryption, fetch pool, classification, UI,
-billing, onboarding, push, operator's console, audit log, hardening). People can sign up, pick starter packs or import their
-feeds, work through what arrives, sorted into four priorities, alone or as a team,
-be notified of what is urgent, and order a bigger plan.
+Status: **M9** (accounts, tenancy, encryption, fetch pool, classification, UI,
+billing, onboarding, push, operator's console, audit log, hardening, backups).
+What is left to do before a launch is in [docs/launch.md](docs/launch.md).
+
+People can sign up, pick starter packs or import their feeds, work through what arrives,
+sorted into four priorities, alone or as a team, be notified of what is urgent, and order
+a bigger plan.
 
 ## Layout
 
@@ -14,9 +17,11 @@ be notified of what is urgent, and order a bigger plan.
 | `crates/web` | HTTP application, and the pages in `assets/` that it serves |
 | `crates/worker` | Polls feeds, delivers, classifies and indexes items, follows subscriptions, sends notifications and queued mail, deletes what expired or nobody has any more |
 | `crates/admin` | The operator's console at `/admin`, and commands |
+| `crates/backup` | Nightly backups, the monthly drill, and restoring |
 | `crates/auth` | Accounts, sessions, second factor, OAuth |
 | `crates/fetch` | HTTP client for untrusted URLs (SSRF guard, size and rate limits) |
 | `crates/ingest` | Source adapters, deduplication, storage, delivery, webhooks |
+| `crates/store` | Object storage |
 | `crates/classify` | Model client, prompt, scoring, policies |
 | `crates/push` | Notifications through ntfy, webhooks and email |
 | `crates/billing` | Orders and subscriptions through Stripe |
@@ -30,7 +35,7 @@ be notified of what is urgent, and order a bigger plan.
 | `crates/ffi` | libsodium binding; the only crate where `unsafe` and C are allowed |
 | `deploy/` | Postgres (with pgmq), pgBouncer, Caddy, Meilisearch and a local object store |
 | `scripts/e2e` | Tests of the UI in a real browser, and attacks on the running stack |
-| `docs/` | [What the penetration test found](docs/pen-test.md), and [what to do after a breach](docs/breach-runbook.md) |
+| `docs/` | [What the penetration test found](docs/pen-test.md), [what to do after a breach](docs/breach-runbook.md), and [before the launch](docs/launch.md) |
 
 ## Run it
 
@@ -58,8 +63,10 @@ classified until you [connect a model](#connecting-a-model).
 | Command | Covers |
 | --- | --- |
 | `cargo test --workspace` | Unit tests |
-| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the console, the audit log, search, the fetch pool, classification, billing and push, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
-| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, who reaches whom, attacks from outside, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI and the console in a browser, rotation of keys and passwords, a takedown, a changed audit log, secret leaks |
+| `scripts/test-db.sh` | Tenant isolation, role privileges, the API, the console, the audit log, search, the fetch pool, classification, billing, push and backups, on real Postgres, pgBouncer and Meilisearch, and against `stripe-mock` |
+| `scripts/smoke.sh` | Boots the full stack: TLS, hardening, who reaches whom, attacks from outside, signup by mail, feeds, classification, SSRF guard, webhooks, push through a real ntfy server, an order, the UI and the console in a browser, rotation of keys and passwords, a takedown, a changed audit log, secret leaks, and a restore after everything was lost |
+| `scripts/load.sh` | Ten days' worth of items at once, while the worker is killed twice: all of them arrive, are classified and can be found |
+| `scripts/check-launch.sh https://<host>` | A real installation, from the outside |
 | `scripts/scan-images.sh` | Known flaws in the images that the smoke test built |
 | `scripts/policy.sh` | `unsafe` confinement, digest and commit pinning, no committed secrets |
 | `cargo +nightly-2026-12-25 miri test -p feed-ffi` | Undefined behaviour in `crates/ffi` |
@@ -453,20 +460,18 @@ DEK only wrapped by the master key (KEK), which comes from `secrets/kek`.
 `secrets/kek` holds one `id:base64` key per line; the first is active. To rotate:
 
 1. Add a new first line: `echo "2027:$(openssl rand -base64 32)"`.
-2. Restart web, worker and console. Then re-wrap all DEKs on the console's page "Keys",
+2. Restart web, worker, console and backup. The log of `backup` then says `the backup key
+   is wrapped with the new KEK`. Then re-wrap all DEKs on the console's page "Keys",
    or with `docker compose run --rm admin rewrap-keys`.
-3. Once that page shows nothing under the old one, remove its line and restart again.
+3. Once that page shows nothing under the old one and the log has said so, remove its line
+   and restart again.
 
 Do this once a year, and at once if the KEK may have leaked. Then also replace the
 DEKs, since who has an old KEK and an old dump has these, too. "Replace the key" on a
-tenant's page makes a new DEK and seals everything again. The old one is kept for a
-week, for mail and documents that are still queued.
+tenant's page makes a new DEK and seals everything again. The old one is kept for 16
+days, for what is still queued, and because backups of the last 14 days need it.
 
-**Back up the KEK apart from the database. Without it, sealed data is lost.**
-
-Deleting a tenant deletes its DEK. For that to reach backups too, dumps of the
-data must exclude the `keystore` schema (`pg_dump --exclude-schema=keystore`),
-and the keystore must be backed up separately, keeping only the latest copy.
+**Keep the KEK apart from the database and the backups. Without it, both are lost.**
 
 ### Secrets in production
 
@@ -494,6 +499,67 @@ values from `.env.example` and put the secret key in
 `secrets/s3_secret_access_key`. The bucket must be private; the worker only needs
 to read, write and delete objects in it. If it keeps old versions, have it delete them
 after a while, or what was deleted stays there.
+
+## Backups
+
+The service `backup` runs every night at `FEED_BACKUP_HOUR` (3:00 UTC). It copies the
+database and the originals into a bucket of its own, set with `FEED_BACKUP_S3_*`, and
+deletes what is older than 14 days. Dumps have the database's rows as of one moment.
+
+- Everything is encrypted before it leaves, with a key that lies in the bucket wrapped by
+  the KEK. **The KEK and the bucket are all that a restore needs**, and the bucket alone
+  is of no use to anybody.
+- What belongs to one tenant is sealed with that tenant's DEK first. The DEKs are in one
+  file, `keystore`, of which there is only the latest copy, renewed every 5 minutes. So
+  once a tenant is deleted, what older dumps have of it cannot be read by anybody, and a
+  restore leaves it out.
+- News from public sources and the addresses of these sources are shared, so they are
+  sealed only with the backup's key, and are gone after 14 days.
+- **The bucket must not keep old versions or lock objects.** An old `keystore` would bring
+  deleted tenants back.
+- Left out is what would be of no use or a danger after a restore: sessions, links from
+  mails, queued mail and notifications, counters, and the search index, which is built anew.
+
+After the first backup and then every 30 days comes a **drill**: the latest dump is
+restored into a temporary Postgres inside the container, and keys, sealed values,
+originals, the schema and the audit log are checked. The service is healthy only if the
+last backup is under 26 hours old and the last drill under 32 days. After a good backup it
+asks for `FEED_BACKUP_PING_URL`, at a service that raises the alarm if that stops.
+
+```sh
+docker compose exec backup /feed-backup now      # before something risky
+docker compose exec backup /feed-backup list
+docker compose exec backup /feed-backup drill
+```
+
+### Restore
+
+On a server that is set up as in "The host", with the same secrets (new database passwords
+are fine) and settings, and images at least as new as those that made the dump:
+
+```sh
+docker compose stop caddy web worker console backup     # if anything still runs
+docker compose run --rm restore                         # the latest dump
+docker compose run --rm restore restore 2027-01-02T03-00-00Z    # or this one
+docker compose up -d
+```
+
+It starts Postgres if necessary, restores into a new database, puts back originals that
+are missing from the object storage, and only then puts the new database in place of the
+one that was there. That one is kept as `feed_before_…`, **with its keys**. Drop it once
+you do not need it:
+
+```sh
+docker compose exec postgres psql --username postgres --command 'DROP DATABASE "feed_before_…"'
+```
+
+Afterwards everybody has to sign in again, and mail that was waiting is not sent. What
+happened since the dump is lost, except that deleted tenants stay deleted, unless that was
+in the last 5 minutes before the loss. Orders of that time are in Stripe's dashboard.
+
+A cluster from before M9 has no role for backups, and the migration fails without it. Add
+it before the update, as `postgres`, with the lines about `feed_backup` in
+`deploy/postgres/initdb/10-roles.sql`.
 
 ## Tenant data
 
@@ -603,7 +669,7 @@ well.
 - **Slow and large requests** end in Caddy: 10 seconds for the headers, 30 for the body,
   at most 2 MB. Floods of connections have to be stopped by the provider.
 - **Memory** is limited for each container. `FEED_POSTGRES_MEMORY` is 2 GiB by default.
-- **Disks** of the server have to be encrypted (LUKS).
+- **Disks** of the server have to be encrypted (LUKS); see [docs/launch.md](docs/launch.md).
 
 ## Release
 

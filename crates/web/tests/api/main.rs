@@ -141,9 +141,13 @@ impl Server {
             shop: Shop::from_env(&stripe.env(), &public_url).unwrap(),
             limits: feed_web::limit::Limits::default(),
         };
+        let contact = Env::from_fn(|key| {
+            (key == "FEED_SECURITY_CONTACT").then(|| "mailto:security@feed.test".to_owned())
+        });
+        let legal = feed_web::Legal::from_env(&contact, &public_url).unwrap();
         Self {
             stripe,
-            app: feed_web::app(feed_web::api(Arc::new(state)).merge(feed_web::site())),
+            app: feed_web::app(feed_web::api(Arc::new(state)).merge(feed_web::site(legal))),
         }
     }
 

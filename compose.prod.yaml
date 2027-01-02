@@ -13,6 +13,16 @@ services:
     image: ${FEED_WEB_IMAGE:?set to name@sha256:digest}
     environment:
       FEED_PUBLIC_URL: https://${FEED_DOMAIN:?set to the public host name}
+      FEED_LEGAL_NAME: ${FEED_LEGAL_NAME:?set to the person or company that runs this}
+      FEED_LEGAL_ADDRESS: ${FEED_LEGAL_ADDRESS:?set to its postal address}
+      FEED_LEGAL_EMAIL: ${FEED_LEGAL_EMAIL:?set to the address for legal and privacy questions}
+      FEED_LEGAL_COUNTRY: ${FEED_LEGAL_COUNTRY:?set to the country whose law applies}
+      FEED_LEGAL_HOSTING: ${FEED_LEGAL_HOSTING:?set to the company that runs the servers, and where}
+      FEED_LEGAL_STORAGE: ${FEED_LEGAL_STORAGE:?set to the company that stores originals, and where}
+      FEED_LEGAL_BACKUPS: ${FEED_LEGAL_BACKUPS:?set to the company that stores backups, and where}
+      FEED_LEGAL_MODEL: ${FEED_LEGAL_MODEL:?set to who runs the model, and where}
+      FEED_LEGAL_MAIL: ${FEED_LEGAL_MAIL:?set to who delivers the mail, and where}
+      FEED_SECURITY_CONTACT: "${FEED_SECURITY_CONTACT:?set to the mailto or https address for reports of flaws}"
   worker:
     build: !reset null
     image: ${FEED_WORKER_IMAGE:?set to name@sha256:digest}
@@ -43,6 +53,24 @@ services:
   search:
     build: !reset null
     image: ${FEED_SEARCH_IMAGE:?set to name@sha256:digest}
+  backup:
+    build: !reset null
+    image: ${FEED_BACKUP_IMAGE:?set to name@sha256:digest}
+    environment: &storage
+      FEED_S3_ENDPOINT: ${FEED_S3_ENDPOINT:?set to the https URL of the object storage}
+      FEED_S3_REGION: ${FEED_S3_REGION:?set to its region}
+      FEED_S3_BUCKET: ${FEED_S3_BUCKET:?set to the bucket}
+      FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:?set to the access key id}
+      FEED_S3_SSE: ${FEED_S3_SSE:-AES256}
+      FEED_BACKUP_S3_ENDPOINT: ${FEED_BACKUP_S3_ENDPOINT:?set to the https URL of the storage for backups}
+      FEED_BACKUP_S3_REGION: ${FEED_BACKUP_S3_REGION:?set to its region}
+      FEED_BACKUP_S3_BUCKET: ${FEED_BACKUP_S3_BUCKET:?set to the bucket, which has to be empty at first}
+      FEED_BACKUP_S3_ACCESS_KEY_ID: ${FEED_BACKUP_S3_ACCESS_KEY_ID:?set to the access key id}
+      FEED_BACKUP_PING_URL: ${FEED_BACKUP_PING_URL:?set to the address of a check that raises the alarm}
+  restore:
+    build: !reset null
+    image: ${FEED_BACKUP_IMAGE:?set to name@sha256:digest}
+    environment: *storage
   pgbouncer:
     build: !reset null
     image: ${FEED_PGBOUNCER_IMAGE:?set to name@sha256:digest}

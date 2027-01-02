@@ -39,7 +39,12 @@ async function providers() {
   ];
 }
 
+/** What somebody agrees to who makes an account with what is above. */
+const terms = (what) => h("p", { class: "quiet" }, `${what}, you accept the `, h("a", { href: "/terms" }, "terms"),
+  ". What happens to your data is in the ", h("a", { href: "/privacy" }, "privacy policy"), ".");
+
 export async function login({ params, go, enter }) {
+  const others = await providers();
   const failed = params.get("error") === "oauth";
   return page("Sign in",
     failed && h("p", { class: "problem", role: "alert" }, "Signing in with that provider did not work. Its email address must be verified."),
@@ -48,7 +53,8 @@ export async function login({ params, go, enter }) {
       if (code) go("/login/totp");
       else await enter();
     }, email(), password(false), submit("Sign in")),
-    await providers(),
+    others,
+    others && terms("If that creates an account"),
     h("p", { class: "quiet" }, h("a", { href: "/forgot-password" }, "Forgot your password?"), " · ",
       h("a", { href: "/signup" }, "Create an account")));
 }
@@ -70,6 +76,7 @@ export async function signup() {
       sent(result.node, "Confirm your address", values.email, "to finish signing up");
     }, email(), password(true), submit("Create account")),
     await providers(),
+    terms("By creating an account"),
     h("p", { class: "quiet" }, "Have an account? ", h("a", { href: "/login" }, "Sign in")));
   return result;
 }
@@ -104,7 +111,7 @@ export function forgotPassword() {
 }
 
 /** Both choose a password with a token from a mail. */
-function choosePassword(title, intro, path) {
+function choosePassword(title, intro, path, ...more) {
   const token = linkToken();
   const result = page(title, intro && h("p", {}, intro),
     form(async ({ password }) => {
@@ -112,11 +119,11 @@ function choosePassword(title, intro, path) {
       result.node.querySelector(".card").replaceChildren(
         h("h1", { tabindex: -1 }, "Done"), h("p", {}, "You can sign in with your new password."),
         h("a", { class: "button primary wide", href: "/login" }, "Sign in"));
-    }, password(true), submit("Set password")));
+    }, password(true), submit("Set password")), more);
   return result;
 }
 
 export const resetPassword = () => choosePassword("Choose a new password", null, "/api/auth/password/reset");
 
 export const acceptInvitation = () => choosePassword("Join your team",
-  "Choose a password for your account.", "/api/auth/accept-invitation");
+  "Choose a password for your account.", "/api/auth/accept-invitation", terms("By joining"));

@@ -30,6 +30,15 @@ services:
     depends_on:
       objects: { condition: service_started }
 
+  backup:
+    networks: [storage]
+    depends_on:
+      objects: { condition: service_started }
+  restore:
+    networks: [storage]
+    depends_on:
+      objects: { condition: service_started }
+
 networks:
   storage: { internal: true }
 

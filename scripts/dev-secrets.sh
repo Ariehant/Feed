@@ -7,11 +7,13 @@ mkdir -p secrets
 # The directory is the access boundary. The files must be world-readable because
 # compose bind-mounts them into containers that run as other users.
 chmod 0700 secrets
-for name in postgres migrator web worker superadmin pgbouncer; do
+for name in postgres migrator web worker superadmin backup pgbouncer; do
     file="secrets/db_${name}_password"
     [[ -s $file ]] || openssl rand -hex 32 >"$file"
 done
 [[ -s secrets/s3_secret_access_key ]] || openssl rand -hex 32 >secrets/s3_secret_access_key
+# The local store knows only one key. In production, backups have their own.
+[[ -s secrets/backup_s3_secret_access_key ]] || cp secrets/s3_secret_access_key secrets/backup_s3_secret_access_key
 [[ -s secrets/search_master_key ]] || openssl rand -hex 32 >secrets/search_master_key
 # The web process's key, which can only search. Meilisearch derives it in the
 # same way, from the id that crates/search/src/lib.rs gives it.

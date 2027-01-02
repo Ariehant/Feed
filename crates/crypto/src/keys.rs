@@ -141,6 +141,53 @@ impl KeyRing {
     }
 }
 
+/// Seals everything that goes into a backup.
+pub struct BackupKey(Key);
+
+const BACKUP_KEY: &str = "feed:backup-key";
+
+impl BackupKey {
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Key(Zeroizing::new(random_bytes())))
+    }
+
+    /// Binds the sealed bytes to `name`, so that none can take another's place.
+    #[must_use]
+    pub fn seal(&self, name: &str, plaintext: &[u8]) -> Vec<u8> {
+        self.0.seal(&format!("feed:backup:{name}"), plaintext)
+    }
+
+    /// # Errors
+    /// If the bytes were altered or have another name.
+    pub fn open(&self, name: &str, sealed: &[u8]) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        self.0.open(&format!("feed:backup:{name}"), sealed)
+    }
+}
+
+impl KeyRing {
+    /// Wraps `key` with the active KEK, as `<id>:<base64>`.
+    #[must_use]
+    pub fn wrap_backup_key(&self, key: &BackupKey) -> String {
+        let (id, kek) = &self.0[0];
+        let wrapped = kek.seal(BACKUP_KEY, key.0.0.as_slice());
+        format!("{id}:{}", BASE64.encode(&wrapped))
+    }
+
+    /// # Errors
+    /// If the KEK is not in the ring, or the wrapped key was altered.
+    pub fn unwrap_backup_key(&self, wrapped: &str) -> Result<BackupKey, CryptoError> {
+        let (id, encoded) = wrapped.split_once(':').ok_or(CryptoError::Format)?;
+        let kek = self.0.iter().find(|(known, _)| known == id);
+        let (_, kek) = kek.ok_or_else(|| CryptoError::UnknownKek(id.to_owned()))?;
+        let bytes = BASE64.decode(encoded.as_bytes());
+        let plain = kek.open(BACKUP_KEY, &bytes.map_err(|_| CryptoError::Format)?)?;
+        let bytes = plain.as_slice().try_into();
+        let bytes: [u8; KEY_LEN] = bytes.map_err(|_| CryptoError::Format)?;
+        Ok(BackupKey(Key(Zeroizing::new(bytes))))
+    }
+}
+
 impl fmt::Debug for KeyRing {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let ids: Vec<&str> = self.0.iter().map(|(id, _)| id.as_str()).collect();
@@ -172,6 +219,9 @@ pub enum Purpose {
     PushWebhook,
     /// Shows that a user signed in with a browser before.
     Device(Uuid),
+    /// What a backup has of a tenant. It is sealed with a [`BackupKey`] on top,
+    /// which also binds it to its place.
+    Backup,
 }
 
 impl fmt::Display for Purpose {
@@ -185,6 +235,7 @@ impl fmt::Display for Purpose {
             Self::PushTopic => f.write_str("push-topic"),
             Self::PushWebhook => f.write_str("push-webhook"),
             Self::Device(user) => write!(f, "device:{user}"),
+            Self::Backup => f.write_str("backup"),
         }
     }
 }
@@ -296,6 +347,23 @@ mod tests {
             only_new.unwrap(tenant, &wrapped),
             Err(CryptoError::UnknownKek(_))
         ));
+    }
+
+    #[test]
+    fn a_backup_opens_with_any_known_kek_and_only_under_its_name() {
+        let key = BackupKey::generate();
+        let sealed = key.seal("a", b"rows");
+        let old = ring(&[("old", 1)]).wrap_backup_key(&key);
+        let both = ring(&[("new", 2), ("old", 1)]);
+        let new = both.wrap_backup_key(&both.unwrap_backup_key(&old).unwrap());
+
+        let only_new = ring(&[("new", 2)]);
+        let opened = only_new.unwrap_backup_key(&new).unwrap();
+        assert_eq!(opened.open("a", &sealed).unwrap().as_slice(), b"rows");
+        assert!(opened.open("b", &sealed).is_err());
+        assert!(only_new.unwrap_backup_key(&old).is_err());
+        let wrong = ring(&[("new", 3)]);
+        assert!(wrong.unwrap_backup_key(&new).is_err());
     }
 
     #[test]

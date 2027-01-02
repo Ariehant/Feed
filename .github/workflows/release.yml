@@ -37,7 +37,8 @@ jobs:
           - { name: worker, context: ., target: worker }
           - { name: migrate, context: ., target: migrate }
           - { name: admin, context: ., target: admin }
-          - { name: postgres, context: deploy/postgres, target: "" }
+          - { name: backup, context: ., target: backup }
+          - { name: postgres, context: ., target: postgres }
           - { name: pgbouncer, context: deploy/pgbouncer, target: "" }
           - { name: caddy, context: deploy/caddy, target: "" }
           - { name: search, context: deploy/search, target: "" }
