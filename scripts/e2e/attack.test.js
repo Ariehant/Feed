@@ -75,7 +75,8 @@ async function signUp() {
 const PUBLIC = `GET /api/auth/csrf, POST /api/auth/signup, POST /api/auth/verify-email, POST /api/auth/accept-invitation,
   POST /api/auth/login, POST /api/auth/password/forgot, POST /api/auth/password/reset, GET /api/auth/providers,
   GET /api/auth/oauth/{provider}/start, GET /api/auth/oauth/{provider}/callback, GET /api/prices, POST /api/hooks/{id},
-  POST /api/stripe/events, GET /admin, GET /admin/{page}, GET /admin/admin.js, GET /admin/assets/{name}`;
+  POST /api/stripe/events, GET /admin, GET /admin/{page}, GET /admin/admin.js, GET /admin/assets/{name},
+  GET /.well-known/security.txt`;
 const ACCOUNT = `POST /api/auth/login/totp, POST /api/auth/logout, GET /api/auth/me, GET /api/auth/sessions, DELETE /api/auth/sessions,
   DELETE /api/auth/sessions/{id}, POST /api/auth/totp/setup, POST /api/auth/totp/enable, POST /api/auth/totp/disable,
   GET /api/plan, GET /api/feeds, GET /api/items, GET /api/items/{id}, PATCH /api/items/{id}, GET /api/digest, GET /api/search,

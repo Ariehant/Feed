@@ -60,6 +60,17 @@ services:
       FEED_STRIPE_WEBHOOK_SECRET_FILE: /run/secrets/stripe_webhook_secret
       # The ntfy server that members subscribe to. https://ntfy.sh if empty.
       FEED_NTFY_URL: ${FEED_NTFY_URL:-}
+      # For the legal pages, which say what is missing.
+      FEED_LEGAL_NAME: ${FEED_LEGAL_NAME:-}
+      FEED_LEGAL_ADDRESS: ${FEED_LEGAL_ADDRESS:-}
+      FEED_LEGAL_EMAIL: ${FEED_LEGAL_EMAIL:-}
+      FEED_LEGAL_COUNTRY: ${FEED_LEGAL_COUNTRY:-}
+      FEED_LEGAL_HOSTING: ${FEED_LEGAL_HOSTING:-}
+      FEED_LEGAL_STORAGE: ${FEED_LEGAL_STORAGE:-}
+      FEED_LEGAL_BACKUPS: ${FEED_LEGAL_BACKUPS:-}
+      FEED_LEGAL_MODEL: ${FEED_LEGAL_MODEL:-}
+      FEED_LEGAL_MAIL: ${FEED_LEGAL_MAIL:-}
+      FEED_SECURITY_CONTACT: ${FEED_SECURITY_CONTACT:-}
     secrets:
       - db_web_password
       - kek
@@ -233,6 +244,63 @@ services:
     mem_limit: 256m
     depends_on: { postgres: { condition: service_healthy } }
 
+  # Every night, an encrypted copy of everything goes into a bucket of its own.
+  backup: &backup
+    <<: *hardened
+    build: { context: ., target: backup }
+    command: ["serve"]
+    environment: &backup-env
+      <<: *db-env
+      FEED_BIND: 127.0.0.1:8080
+      FEED_DB_HOST: postgres
+      FEED_DB_USER: feed_backup
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_backup_password
+      FEED_KEK_FILE: /run/secrets/kek
+      FEED_BACKUP_SCRATCH: /scratch
+      # In UTC.
+      FEED_BACKUP_HOUR: ${FEED_BACKUP_HOUR:-3}
+      # Asked for after each success. Whoever is behind it should raise the alarm
+      # when it was not for a day.
+      FEED_BACKUP_PING_URL: ${FEED_BACKUP_PING_URL:-}
+      FEED_S3_ENDPOINT: ${FEED_S3_ENDPOINT:-http://objects:7070}
+      FEED_S3_REGION: ${FEED_S3_REGION:-us-east-1}
+      FEED_S3_BUCKET: ${FEED_S3_BUCKET:-feed}
+      FEED_S3_ACCESS_KEY_ID: ${FEED_S3_ACCESS_KEY_ID:-feed}
+      FEED_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/s3_secret_access_key
+      FEED_S3_SSE: ${FEED_S3_SSE:-}
+      FEED_BACKUP_S3_ENDPOINT: ${FEED_BACKUP_S3_ENDPOINT:-http://objects:7070}
+      FEED_BACKUP_S3_REGION: ${FEED_BACKUP_S3_REGION:-us-east-1}
+      FEED_BACKUP_S3_BUCKET: ${FEED_BACKUP_S3_BUCKET:-backup}
+      FEED_BACKUP_S3_ACCESS_KEY_ID: ${FEED_BACKUP_S3_ACCESS_KEY_ID:-feed}
+      FEED_BACKUP_S3_SECRET_ACCESS_KEY_FILE: /run/secrets/backup_s3_secret_access_key
+      FEED_BACKUP_S3_SSE: ${FEED_BACKUP_S3_SSE:-}
+    secrets: [db_backup_password, kek, s3_secret_access_key, backup_s3_secret_access_key]
+    # egress_backup: the two object storages.
+    networks: [data, egress_backup]
+    # Once a month it holds the whole database, restored, for some minutes.
+    volumes: ["backup-scratch:/scratch"]
+    shm_size: 256m
+    mem_limit: 1g
+    cpu_shares: 256
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  # docker compose run --rm restore; see "Restore" in the README.
+  restore:
+    <<: *backup
+    restart: "no"
+    profiles: [restore]
+    command: ["restore"]
+    environment:
+      <<: *backup-env
+      # Only a superuser can create databases and extensions.
+      FEED_DB_USER: postgres
+      FEED_DB_PASSWORD_FILE: /run/secrets/db_postgres_password
+    secrets: [db_postgres_password, kek, s3_secret_access_key, backup_s3_secret_access_key]
+    healthcheck: { disable: true }
+    depends_on:
+      postgres: { condition: service_healthy }
+
   pgbouncer:
     <<: *hardened
     build: deploy/pgbouncer
@@ -250,7 +318,7 @@ services:
 
   postgres:
     <<: *hardened
-    build: deploy/postgres
+    build: { context: ., target: postgres }
     environment:
       POSTGRES_PASSWORD_FILE: /run/secrets/db_postgres_password
       POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256 --auth-local=peer --data-checksums
@@ -263,6 +331,7 @@ services:
       - db_web_password
       - db_worker_password
       - db_superadmin_password
+      - db_backup_password
       - db_pgbouncer_password
     networks: [data]
     mem_limit: ${FEED_POSTGRES_MEMORY:-2g}
@@ -281,6 +350,7 @@ networks:
   egress_web:
   egress_worker:
   egress_console:
+  egress_backup:
   frontend: { internal: true }
   console: { internal: true }
   pool_web: { internal: true }
@@ -294,6 +364,7 @@ volumes:
   caddy-config:
   postgres-data:
   search-data:
+  backup-scratch:
 
 secrets:
   db_postgres_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_postgres_password" }
@@ -301,6 +372,7 @@ secrets:
   db_web_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_web_password" }
   db_worker_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_worker_password" }
   db_superadmin_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_superadmin_password" }
+  db_backup_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_backup_password" }
   db_pgbouncer_password: { file: "${FEED_SECRETS_DIR:-./secrets}/db_pgbouncer_password" }
   kek: { file: "${FEED_SECRETS_DIR:-./secrets}/kek" }
   search_master_key: { file: "${FEED_SECRETS_DIR:-./secrets}/search_master_key" }
@@ -310,6 +382,7 @@ secrets:
   oauth_github_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_github_secret" }
   oauth_google_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/oauth_google_secret" }
   s3_secret_access_key: { file: "${FEED_SECRETS_DIR:-./secrets}/s3_secret_access_key" }
+  backup_s3_secret_access_key: { file: "${FEED_SECRETS_DIR:-./secrets}/backup_s3_secret_access_key" }
   stripe_key: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_key" }
   stripe_read_key: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_read_key" }
   stripe_webhook_secret: { file: "${FEED_SECRETS_DIR:-./secrets}/stripe_webhook_secret" }

@@ -10,7 +10,8 @@ use sqlx::{AssertSqlSafe, PgConnection, PgPool};
 use uuid::Uuid;
 
 /// Tables that may exist without a tenant, each for a stated reason.
-const NOT_TENANT_DATA: [&str; 5] = [
+const NOT_TENANT_DATA: [&str; 6] = [
+    "app.installation", // a random id
     "app.loose_items",  // ids of pool items that are about to be deleted
     "app.object_trash", // names of objects that are about to be deleted
     "app.plans",        // the same for everybody, and nobody can change it

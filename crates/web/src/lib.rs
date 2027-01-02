@@ -11,6 +11,7 @@ mod export;
 pub mod extract;
 mod feeds;
 mod items;
+mod legal;
 pub mod limit;
 mod push;
 mod settings;
@@ -32,6 +33,7 @@ use feed_billing::Shop;
 use feed_crypto::KeyRing;
 use feed_push::NtfyServer;
 use feed_search::Search;
+pub use legal::Legal;
 pub use site::{missing, shared};
 use sqlx::PgPool;
 use tower_http::{limit::RequestBodyLimitLayer, timeout::TimeoutLayer, trace::TraceLayer};
@@ -91,8 +93,8 @@ pub fn api(state: Arc<AppState>) -> Router {
 }
 
 /// The pages: public ones, and the app that uses the API.
-pub fn site() -> Router {
-    site::router()
+pub fn site(legal: Legal) -> Router {
+    site::router().merge(legal.router())
 }
 
 /// Wraps `routes` in the middleware every endpoint must have.

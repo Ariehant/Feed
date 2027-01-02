@@ -43,6 +43,7 @@ images checked with `scripts/verify-release.sh`.
 | --- | --- |
 | Database passwords | `scripts/rotate-db-passwords.sh`, then seal the secrets again |
 | KEK | "Encryption" in the README: new first line, restart, `rewrap-keys`, remove the old line, restart |
+| Backups | New bucket, new key for it in `secrets/backup_s3_secret_access_key`, restart `backup`, and delete the old bucket once the first drill has succeeded. If the KEK may be out too, this is urgent: whoever has both can read everything |
 | DEKs, if the old KEK **and** a dump may be out | "Replace the key" on each tenant's page in the console |
 | Stripe keys and webhook secret | Roll them in Stripe's dashboard, which ends the old ones |
 | Gmail app password, OAuth client secrets, ntfy token, object storage key, model key | At each provider: delete the old one, put the new one in its file, restart |
@@ -54,6 +55,9 @@ the notice. To end a second factor for somebody: `admin reset-second-factor <ema
 
 If password hashes may be out: they are Argon2id with 64 MiB, so guessing is slow, but
 ask everybody to choose a new one.
+
+If the data itself was changed, go back to a backup from before: "Restore" in the README.
+Keep the changed database, which the restore leaves beside the new one, as evidence.
 
 ## 3. Find out what happened
 

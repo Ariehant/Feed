@@ -11,11 +11,11 @@ use axum::{
     routing::get,
 };
 
-const HTML: &str = "text/html; charset=utf-8";
+pub(crate) const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 const SVG: &str = "image/svg+xml";
-const TEXT: &str = "text/plain; charset=utf-8";
+pub(crate) const TEXT: &str = "text/plain; charset=utf-8";
 
 struct Asset {
     path: &'static str,
@@ -81,36 +81,57 @@ static VERSION: LazyLock<String> = LazyLock::new(|| {
     for asset in ASSETS.iter().chain([&APP, &NOT_FOUND]) {
         hash.update(asset.content);
     }
-    data_encoding::HEXLOWER.encode(&hash.finalize().as_bytes()[..12])
+    shortened(&hash.finalize())
 });
+
+fn shortened(hash: &blake3::Hash) -> String {
+    data_encoding::HEXLOWER.encode(&hash.as_bytes()[..12])
+}
+
+/// Changes whenever the content does.
+pub(crate) fn tag_of(content: &[u8]) -> String {
+    shortened(&blake3::hash(content))
+}
 
 pub fn router() -> Router {
     let mut router = Router::new();
     for asset in ASSETS {
         router = router.route(
             asset.path,
-            get(async |headers: HeaderMap| serve(asset, &headers)),
+            get(async |headers: HeaderMap| serve_asset(asset, &headers)),
         );
     }
     for path in APP_PATHS {
-        router = router.route(path, get(async |headers: HeaderMap| serve(&APP, &headers)));
+        router = router.route(
+            path,
+            get(async |headers: HeaderMap| serve_asset(&APP, &headers)),
+        );
     }
     router.fallback(missing)
 }
 
 /// Browsers keep a copy, but ask every time whether it is still current. So all
 /// parts of the app are always of the same release.
-fn serve(asset: &Asset, request: &HeaderMap) -> Response {
-    let tag = format!("\"{}\"", *VERSION);
+fn serve_asset(asset: &Asset, request: &HeaderMap) -> Response {
+    serve(&VERSION, asset.kind, asset.content, request)
+}
+
+pub(crate) fn serve(
+    version: &str,
+    kind: &'static str,
+    content: impl IntoResponse,
+    request: &HeaderMap,
+) -> Response {
+    let tag = format!("\"{version}\"");
     // The proxy adds a suffix to the tag when it compresses.
     let known = request
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.contains(VERSION.as_str()));
+        .is_some_and(|value| value.contains(version));
     let mut response = if known {
         StatusCode::NOT_MODIFIED.into_response()
     } else {
-        ([(header::CONTENT_TYPE, asset.kind)], asset.content).into_response()
+        ([(header::CONTENT_TYPE, kind)], content).into_response()
     };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -128,7 +149,7 @@ pub async fn shared(Path(name): Path<String>, request: Request) -> Response {
             && asset.path.strip_prefix("/assets/") == Some(&name)
     });
     match asset {
-        Some(asset) => serve(asset, request.headers()),
+        Some(asset) => serve_asset(asset, request.headers()),
         None => missing(request).await,
     }
 }

@@ -137,7 +137,7 @@ fn ingest(env: &Env, pool: PgPool, ring: Arc<KeyRing>) -> anyhow::Result<Ingest>
     };
     let egress = env.optional("FEED_EGRESS_BYTES_PER_SECOND")?;
     let fetcher = Fetcher::new(&user_agent, egress.unwrap_or(DEFAULT_EGRESS))?;
-    let store = Store::from_env(env)?;
+    let store = Store::from_env(env, "FEED_S3")?;
     let rsshub = env.optional("FEED_RSSHUB_URL")?;
     Ok(Ingest::new(pool, ring, fetcher, store, rsshub))
 }

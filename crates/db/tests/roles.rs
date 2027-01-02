@@ -88,7 +88,26 @@ async fn the_web_role_cannot_choose_anyones_role() {
 
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
-async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
+async fn the_backup_role_reads_everything_and_changes_nothing() {
+    for sql in [
+        "INSERT INTO app.loose_items VALUES (gen_random_uuid())",
+        "UPDATE app.users SET role = 'superadmin'",
+        "DELETE FROM keystore.tenant_keys",
+        "TRUNCATE app.audit_log",
+        "CREATE TABLE app.injected (id int)",
+        "SET ROLE feed_migrator",
+        "SELECT rolpassword FROM pg_authid",
+    ] {
+        assert_denied("feed_backup", sql).await;
+    }
+    let mut backup = connect("feed_backup").await;
+    let sql = "SELECT FROM app.users, keystore.tenant_keys, app.installation, pgmq.q_email";
+    run(&mut backup, sql).await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "needs scripts/test-db.sh"]
+async fn only_two_bypass_rls_and_nobody_is_superuser() {
     let mut connection = connect("feed_web").await;
     let rows = sqlx::query(
         "SELECT rolname::text, rolbypassrls, rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication
@@ -102,6 +121,7 @@ async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
         .map(|row| (row.get(0), row.get(1), row.get(2)))
         .collect();
     let expected = [
+        ("feed_backup", true),
         ("feed_migrator", false),
         ("feed_pgbouncer", false),
         ("feed_resolver", false),
@@ -118,7 +138,7 @@ async fn only_superadmin_bypasses_rls_and_nobody_is_superuser() {
 #[tokio::test]
 #[ignore = "needs scripts/test-db.sh"]
 async fn no_role_can_keep_the_database_busy_for_ever() {
-    for role in ["feed_web", "feed_worker", "feed_superadmin"] {
+    for role in ["feed_web", "feed_worker", "feed_superadmin", "feed_backup"] {
         let limits: (i32, i32) = sqlx::query_as(
             "SELECT extract(epoch FROM current_setting('statement_timeout')::interval)::int,
                     extract(epoch FROM current_setting('idle_in_transaction_session_timeout')::interval)::int",

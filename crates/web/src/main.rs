@@ -15,7 +15,7 @@ use feed_crypto::KeyRing;
 use feed_db::DbConfig;
 use feed_push::NtfyServer;
 use feed_search::Search;
-use feed_web::AppState;
+use feed_web::{AppState, Legal};
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -39,6 +39,7 @@ async fn main() -> anyhow::Result<()> {
     if billing.is_none() {
         tracing::warn!("FEED_STRIPE_KEY_FILE is empty, so paid plans cannot be ordered");
     }
+    let legal = Legal::from_env(&env, &public_url)?;
     let pool = DbConfig::from_env(&env)?.lazy_pool();
     let http = reqwest::Client::builder()
         .user_agent("feed")
@@ -66,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
     let checked = pool.clone();
     let routes = health::router(move || feed_db::is_reachable(checked.clone()))
         .merge(feed_web::api(Arc::new(state)))
-        .merge(feed_web::site());
+        .merge(feed_web::site(legal));
     let app = feed_web::app(routes);
 
     let stop = shutdown::signalled()?;

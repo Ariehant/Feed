@@ -1,5 +1,5 @@
 #!/bin/sh
-# Buckets are directories; /data/feed is the only one. The key is exported here
+# Buckets are directories: /data/feed and /data/backup. The key is exported here
 # so that it never appears in the container's configuration.
 set -eu
 ROOT_SECRET_ACCESS_KEY=$(cat /run/secrets/s3_secret_access_key)

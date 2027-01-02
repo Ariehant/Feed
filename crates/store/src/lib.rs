@@ -1,4 +1,4 @@
-//! Object storage for originals. Objects are never changed, only deleted.
+//! Object storage: any S3-compatible service.
 
 use std::{
     collections::HashMap,
@@ -8,8 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use feed_common::config::{ConfigError, Env};
-use reqwest::{Client, Method, StatusCode, redirect};
-use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect};
+use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle, actions::ListObjectsV2};
 use secrecy::ExposeSecret;
 use tokio::time::sleep;
 use url::Url;
@@ -29,6 +29,8 @@ pub enum StoreError {
     Status(StatusCode),
     #[error(transparent)]
     Transport(reqwest::Error),
+    #[error("the list of objects is malformed")]
+    List,
 }
 
 impl From<reqwest::Error> for StoreError {
@@ -39,9 +41,16 @@ impl From<reqwest::Error> for StoreError {
 }
 
 impl StoreError {
+    /// Whether it failed because there is no such object.
+    #[must_use]
+    pub fn is_missing(&self) -> bool {
+        matches!(self, Self::Status(StatusCode::NOT_FOUND))
+    }
+
     fn is_temporary(&self) -> bool {
         match self {
             Self::Transport(_) => true,
+            Self::List => false,
             Self::Status(status) => {
                 status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
             }
@@ -66,18 +75,20 @@ struct S3 {
 }
 
 impl Store {
-    /// Any S3-compatible service, from the `FEED_S3_*` settings.
+    /// The bucket that settings with this prefix describe, such as
+    /// `FEED_S3_ENDPOINT` for `FEED_S3`.
     ///
     /// # Errors
     /// If a setting is missing or malformed.
-    pub fn from_env(env: &Env) -> Result<Self, ConfigError> {
-        let endpoint: Url = env.required("FEED_S3_ENDPOINT")?;
-        let region: String = env.required("FEED_S3_REGION")?;
-        let name: String = env.required("FEED_S3_BUCKET")?;
-        let key: String = env.required("FEED_S3_ACCESS_KEY_ID")?;
-        let secret = env.secret("FEED_S3_SECRET_ACCESS_KEY")?;
+    pub fn from_env(env: &Env, prefix: &str) -> Result<Self, ConfigError> {
+        let setting = |name| format!("{prefix}_{name}");
+        let endpoint: Url = env.required(&setting("ENDPOINT"))?;
+        let region: String = env.required(&setting("REGION"))?;
+        let name: String = env.required(&setting("BUCKET"))?;
+        let key: String = env.required(&setting("ACCESS_KEY_ID"))?;
+        let secret = env.secret(&setting("SECRET_ACCESS_KEY"))?;
         let invalid = |reason: String| ConfigError::Invalid {
-            key: "FEED_S3_ENDPOINT".to_owned(),
+            key: setting("ENDPOINT"),
             reason,
         };
         let client = Client::builder()
@@ -91,7 +102,7 @@ impl Store {
             bucket: Bucket::new(endpoint, UrlStyle::Path, name, region)
                 .map_err(|error| invalid(error.to_string()))?,
             credentials: Credentials::new(key, secret.expose_secret()),
-            encryption: env.optional("FEED_S3_SSE")?,
+            encryption: env.optional(&setting("SSE"))?,
         })))))
     }
 
@@ -101,8 +112,7 @@ impl Store {
         Self(Arc::new(Backend::Memory(Mutex::default())))
     }
 
-    /// Writes an object. Keys contain a hash of the content, so writing one
-    /// again changes nothing.
+    /// Writes an object, in place of the one that had this name.
     ///
     /// # Errors
     /// If the service is unavailable or refuses.
@@ -135,6 +145,26 @@ impl Store {
         }
     }
 
+    /// The names of all objects that start with `prefix`, in order.
+    ///
+    /// # Errors
+    /// If the service is unavailable or refuses.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        match &*self.0 {
+            Backend::S3(s3) => s3.list(prefix).await,
+            Backend::Memory(objects) => {
+                let objects = objects.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut keys: Vec<String> = objects
+                    .keys()
+                    .filter(|key| key.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                keys.sort_unstable();
+                Ok(keys)
+            }
+        }
+    }
+
     /// # Errors
     /// If the object does not exist or the service is unavailable.
     pub async fn get(&self, key: &str) -> Result<Bytes, StoreError> {
@@ -150,26 +180,41 @@ impl Store {
 }
 
 impl S3 {
-    async fn send(&self, method: Method, key: &str, content: Bytes) -> Result<Bytes, StoreError> {
-        let mut pauses = RETRIES.into_iter();
+    async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let mut keys = Vec::new();
+        let mut next: Option<String> = None;
         loop {
-            let error = match self.attempt(&method, key, content.clone()).await {
-                Ok(body) => return Ok(body),
-                Err(error) => error,
-            };
-            match pauses.next() {
-                Some(pause) if error.is_temporary() => sleep(pause).await,
-                _ => return Err(error),
+            let body = answer(|| {
+                let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
+                action.with_prefix(prefix);
+                if let Some(token) = &next {
+                    action.with_continuation_token(token);
+                }
+                self.client.get(action.sign(SIGNATURE_LIFETIME))
+            })
+            .await?;
+            let page = std::str::from_utf8(&body)
+                .ok()
+                .and_then(|body| ListObjectsV2::parse_response(body).ok())
+                .ok_or(StoreError::List)?;
+            keys.extend(page.contents.into_iter().map(|object| object.key));
+            let more = page.next_continuation_token;
+            if more.is_none() {
+                return Ok(keys);
             }
+            // The same page again would mean doing this for ever.
+            if more == next {
+                return Err(StoreError::List);
+            }
+            next = more;
         }
     }
 
-    async fn attempt(
-        &self,
-        method: &Method,
-        key: &str,
-        content: Bytes,
-    ) -> Result<Bytes, StoreError> {
+    async fn send(&self, method: Method, key: &str, content: Bytes) -> Result<Bytes, StoreError> {
+        answer(|| self.request(&method, key, content.clone())).await
+    }
+
+    fn request(&self, method: &Method, key: &str, content: Bytes) -> RequestBuilder {
         let credentials = Some(&self.credentials);
         let mut encryption = None;
         let url = if method == Method::PUT {
@@ -188,16 +233,43 @@ impl S3 {
                 .get_object(credentials, key)
                 .sign(SIGNATURE_LIFETIME)
         };
-        let mut request = self.client.request(method.clone(), url).body(content);
-        if let Some(algorithm) = encryption {
-            request = request.header(SSE_HEADER, algorithm);
+        let request = self.client.request(method.clone(), url).body(content);
+        match encryption {
+            Some(algorithm) => request.header(SSE_HEADER, algorithm),
+            None => request,
         }
-        let response = request.send().await?;
-        if !response.status().is_success() {
-            return Err(StoreError::Status(response.status()));
-        }
-        Ok(response.bytes().await?)
     }
+}
+
+/// Sends what `request` makes, again after a while if that may help.
+async fn answer(request: impl Fn() -> RequestBuilder) -> Result<Bytes, StoreError> {
+    let mut pauses = RETRIES.into_iter();
+    loop {
+        let error = match attempt(request()).await {
+            Ok(body) => return Ok(body),
+            Err(error) => error,
+        };
+        match pauses.next() {
+            Some(pause) if error.is_temporary() => sleep(pause).await,
+            _ => return Err(error),
+        }
+    }
+}
+
+async fn attempt(request: RequestBuilder) -> Result<Bytes, StoreError> {
+    let response = request.send().await?;
+    if !response.status().is_success() {
+        return Err(StoreError::Status(response.status()));
+    }
+    Ok(response.bytes().await?)
+}
+
+/// Whether an object is what its name says: names of originals have a hash of them.
+#[must_use]
+pub fn is_intact(key: &str, content: &[u8]) -> bool {
+    let name = key.rsplit('/').next().unwrap_or_default();
+    let hash = name.split('.').next().unwrap_or_default();
+    blake3::Hash::from_hex(hash).is_ok_and(|hash| hash == blake3::hash(content))
 }
 
 /// The key of an entry's original content.
@@ -284,6 +356,15 @@ mod tests {
         assert!(store.delete("raw/ab/cd").await.is_err());
         let request = requests.lock().unwrap().remove(0);
         assert!(request.starts_with("DELETE /b/raw/ab/cd?"), "{request}");
+    }
+
+    #[test]
+    fn names_tell_whether_the_content_is_intact() {
+        let key = raw_key(&blake3::hash(b"x"));
+        assert!(is_intact(&key, b"x") && !is_intact(&key, b"y"));
+        let warc = format!("warc/2027/01/02/{}.warc.gz", blake3::hash(b"x"));
+        assert!(is_intact(&warc, b"x") && !is_intact(&warc, b"y"));
+        assert!(!is_intact("raw/ab/other", b"x"));
     }
 
     #[tokio::test]

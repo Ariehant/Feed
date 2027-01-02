@@ -8,7 +8,7 @@ scanner=anchore/grype:v0.124.0@sha256:4a04a5aa499cf7b31034a7a64adc098d642ab35b76
 work=$(mktemp -d)
 trap 'docker run --rm --user 0 --volume "$work:/work" --entrypoint rm feed-smoke-feeds -rf /work/db; rm -rf "$work"' EXIT
 failed=0
-for image in feed-smoke-{web,worker,admin,migrate,postgres,pgbouncer,caddy,search}; do
+for image in feed-smoke-{web,worker,admin,migrate,backup,postgres,pgbouncer,caddy,search}; do
     docker save --output "$work/image.tar" "$image"
     echo "== $image"
     docker run --rm --volume "$work:/work" --env GRYPE_DB_CACHE_DIR=/work/db "$scanner" \

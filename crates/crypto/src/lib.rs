@@ -8,7 +8,7 @@
 mod keys;
 mod token;
 
-pub use keys::{CryptoError, Dek, KeyRing, Purpose, WrappedDek};
+pub use keys::{BackupKey, CryptoError, Dek, KeyRing, Purpose, WrappedDek};
 pub use token::{Token, hash_credential};
 
 /// # Panics

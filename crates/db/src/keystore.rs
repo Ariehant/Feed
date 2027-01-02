@@ -1,5 +1,7 @@
 //! Stores wrapped DEKs, and seals and opens values with them.
 
+use std::collections::HashMap;
+
 use feed_crypto::{CryptoError, Dek, KeyRing, Purpose, WrappedDek};
 use sqlx::{AssertSqlSafe, PgConnection};
 use uuid::Uuid;
@@ -115,8 +117,8 @@ fn user_purpose(user: &str) -> Option<Purpose> {
 }
 
 /// Gives the transaction's tenant a new DEK and seals everything stored with it
-/// anew. Earlier keys still open what is queued, until they are deleted a week
-/// later. Returns the version of the new key. Needs the `feed_superadmin` role.
+/// anew. Earlier keys still open what is queued and what backups have, until they are
+/// deleted 16 days later. Returns the version of the new key. Needs the `feed_superadmin` role.
 ///
 /// # Errors
 /// If a value cannot be opened, or the database fails. Then nothing changed.
@@ -160,6 +162,43 @@ pub async fn rotate(tx: &mut TenantTx, ring: &KeyRing) -> Result<i32, KeyError> 
         }
     }
     Ok(new.version())
+}
+
+/// Opens everything stored that is sealed, and returns how many values that were. For
+/// trying out a restored database. Needs a role that may read all tenants.
+///
+/// # Errors
+/// If a value cannot be opened, or the database fails.
+pub async fn check_all(connection: &mut PgConnection, ring: &KeyRing) -> Result<usize, KeyError> {
+    let mut deks = HashMap::new();
+    let wrapped: Vec<(Uuid, i32, String, Vec<u8>)> =
+        sqlx::query_as("SELECT tenant_id, version, kek_id, wrapped_dek FROM keystore.tenant_keys")
+            .fetch_all(&mut *connection)
+            .await?;
+    for (tenant, version, kek_id, bytes) in wrapped {
+        let wrapped = WrappedDek {
+            version,
+            kek_id,
+            bytes,
+        };
+        deks.insert((tenant, version), ring.unwrap(tenant, &wrapped)?);
+    }
+    let mut opened = 0;
+    for (table, key, column, purpose) in SEALED {
+        let select = format!(
+            "SELECT tenant_id, {key}::text, {column} FROM {table} WHERE {column} IS NOT NULL"
+        );
+        let rows: Vec<(Uuid, String, Vec<u8>)> = sqlx::query_as(AssertSqlSafe(select))
+            .fetch_all(&mut *connection)
+            .await?;
+        opened += rows.len();
+        for (tenant, row, sealed) in rows {
+            let dek = deks.get(&(tenant, Dek::version_of(&sealed)?));
+            let purpose = purpose(&row).ok_or(CryptoError::Format)?;
+            dek.ok_or(KeyError::Missing)?.open(purpose, &sealed)?;
+        }
+    }
+    Ok(opened)
 }
 
 /// Re-wraps every DEK that is not under the active KEK, and returns how many

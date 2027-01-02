@@ -78,4 +78,4 @@ address inside.
 ## Not covered
 
 Stripe, Gmail, GitHub, Google and ntfy.sh themselves. The server it will run on, since
-there is none yet. Load: that is part of M9.
+there is none yet. Load has a test of its own, `scripts/load.sh`.

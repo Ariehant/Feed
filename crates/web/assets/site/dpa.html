@@ -1,0 +1,66 @@
+<h1>Agreement on data processing</h1>
+<p>Last changed on {{changed}}.</p>
+<p>This is the agreement that Article 28 GDPR asks for. It is between you, the customer (&#8220;controller&#8221;), and {{operator}}, {{address}} (&#8220;processor&#8221;), and is part of the <a href="/terms">terms of service</a>. If you need a signed copy, write to {{email}}.</p>
+
+<h2>1. What it is about</h2>
+<div class="scroll">
+<table>
+<tbody>
+<tr><th scope="row">Purpose</th><td>To run the customer&#8217;s workspace: fetch, sort, show and search items, and send notifications</td></tr>
+<tr><th scope="row">People</th><td>Members of the workspace; people who are named in what the customer sends in</td></tr>
+<tr><th scope="row">Data</th><td>Email addresses, IP addresses, browsers, what was done when, sources, keywords, reading status, documents sent to webhooks</td></tr>
+<tr><th scope="row">Duration</th><td>As long as the workspace exists, and then as described in section 7</td></tr>
+</tbody>
+</table>
+</div>
+<p>It is not made for special categories of data (Article 9 GDPR). Do not send any in.</p>
+
+<h2>2. Instructions</h2>
+<p>The processor handles the data only as the controller instructs: with the settings of the service, this agreement, or in writing. If the law demands anything else, the processor says so beforehand, if it may. If it thinks an instruction is against the law, it says that, too.</p>
+
+<h2>3. Confidentiality</h2>
+<p>Only people who need to have access, and they are bound to secrecy. Whenever somebody looks at a workspace with the operator&#8217;s console, that is recorded in a log that nobody can change unnoticed.</p>
+
+<h2>4. Security</h2>
+<ul>
+<li>Connections are encrypted with TLS 1.2 or later, disks with LUKS.</li>
+<li>Every workspace has an encryption key of its own (DEK). It seals secrets of second factors, webhook and model keys, notification addresses, and waiting mail and documents. The database has it only encrypted with a master key, which is kept apart.</li>
+<li>The database itself separates the workspaces from each other, in addition to the application.</li>
+<li>Passwords are stored as Argon2id hashes. Access of operators needs a second factor.</li>
+<li>Every change is tested for known flaws before it is released, and releases are signed.</li>
+<li>Backups are made every night, encrypted before they leave the server, stored apart, and tried out every month.</li>
+</ul>
+<p>The processor may change these measures, but not below this level.</p>
+
+<h2 id="subprocessors">5. Subprocessors</h2>
+<p>The controller agrees to these:</p>
+<div class="scroll">
+<table>
+<thead><tr><th scope="col">Who</th><th scope="col">For</th></tr></thead>
+<tbody>
+<tr><td>{{hosting}}</td><td>Servers</td></tr>
+<tr><td>{{storage}}</td><td>Originals of items</td></tr>
+<tr><td>{{backups}}</td><td>Encrypted backups</td></tr>
+<tr><td>{{model}}</td><td>Classifying items</td></tr>
+<tr><td>{{mail}}</td><td>Mail</td></tr>
+<tr><td>{{ntfy}}</td><td>Push messages, if turned on</td></tr>
+<tr><td>Stripe</td><td>Payments, if a plan is ordered</td></tr>
+</tbody>
+</table>
+</div>
+<p>The processor binds them to the same duties, and is liable for them as for itself. It announces a new one by mail at least 30 days before. If the controller objects for a good reason and there is no other way, it can end the contract at that time and gets back what it paid for the time after. Data goes to countries outside the EU only as Chapter V GDPR allows.</p>
+
+<h2>6. Help</h2>
+<p>The processor helps the controller to answer people who ask for their rights, with impact assessments, and with questions of authorities. If personal data is breached, it tells the controller without undue delay, and within 48 hours after it learned of it, what happened, whose data it was, and what is being done.</p>
+
+<h2>7. Deletion</h2>
+<p>The controller can export the workspace at any time. When it is deleted:</p>
+<ol>
+<li>In the same moment, accounts, settings and the workspace&#8217;s key are removed from the database. The rest can no longer be reached from then on, and is deleted in the following hours.</li>
+<li>Within minutes, the key is removed from the backup of the keys as well. Of that, there is only ever the latest copy.</li>
+<li>In the nightly backups, everything that belongs to one workspace is encrypted with that workspace&#8217;s key. Without it, <strong>nobody can read it any more, including the processor</strong>, although the backups still exist. The encrypted remains are deleted after 14 days at the latest.</li>
+</ol>
+<p>Not part of this is what does not belong to one workspace alone: news from public sources, and the addresses of these sources. Nothing in it says who read them. Invoices stay for as long as the law says.</p>
+
+<h2>8. Checks</h2>
+<p>The processor shows the controller on request that it keeps to this agreement. If documents are not enough, the controller can have it checked, once a year and after a breach, with 30 days&#8217; notice, by somebody who is bound to secrecy and does not compete with the processor. Each side bears its own costs.</p>
