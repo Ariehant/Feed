@@ -3,7 +3,7 @@ FROM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468
 WORKDIR /src
 # The image already ships the toolchain named in rust-toolchain.toml; this stops
 # rustup from downloading the lint components listed there.
-ENV RUSTUP_TOOLCHAIN=1.100.1
+ENV RUSTUP_TOOLCHAIN=1.101.0
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

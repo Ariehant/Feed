@@ -6,6 +6,11 @@ updates:
     cooldown: { default-days: 7 }
     groups:
       minor-and-patch: { update-types: [minor, patch] }
+    ignore:
+      # Documents are checked with the parser that feed-rs reads them with, so that
+      # both see the same. Goes up together with feed-rs. CI still reports advisories.
+      - dependency-name: quick-xml
+        versions: [">=0.43.0"]
   - package-ecosystem: rust-toolchain
     directory: /
     schedule: { interval: weekly }
@@ -26,6 +31,11 @@ updates:
     cooldown: { default-days: 7 }
     allow:
       - dependency-type: all
+    ignore:
+      # Caddy 2.11.9 does not compile with these. Try again with its next release.
+      # CI still reports advisories.
+      - dependency-name: github.com/quic-go/quic-go
+        versions: [">=0.65.0"]
     groups:
       caddy: { patterns: ["*"] }
   - package-ecosystem: npm
