@@ -1,6 +1,6 @@
 # PgBouncer without OpenSSL: the networks it is on do not leave the host, so nothing
 # here speaks TLS to it. Published images have OpenSSL, and its flaws.
-FROM rust:1.100.1-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS build
+FROM rust:1.101.0-trixie@sha256:5acc77a1b13f4770295cabb9bec92ad15fea1f773af2e468a26af954b2fb31be AS build
 WORKDIR /src
 ADD --checksum=sha256:bc3c7241160cda1648d34a89bea317b2a0be5db0a276b4232b4a880d603956d7 https://github.com/pgbouncer/pgbouncer/releases/download/pgbouncer_1_26_2/pgbouncer-1.26.2.tar.gz ./
 # libevent is linked in, so its fixes come with a newer base image.
